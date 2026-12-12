@@ -516,7 +516,19 @@ func (rc *recorder) record(event task.Event) error {
 	// (trace ids later), which context.Background() would drop.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(rc.ctx), storeWriteTimeout)
 	defer cancel()
-	if _, err := rc.relay.append(ctx, rc.task.ID, rc.task.Version, event); err != nil {
+	_, err := rc.relay.append(ctx, rc.task.ID, rc.task.Version, event)
+	if finished, ok := event.(task.ToolCallFinished); ok && errors.Is(err, eventstore.ErrTooLarge) {
+		// The result does not fit the store. Record the call as failed
+		// instead: a task that can never write its result would otherwise
+		// run again on every retry and every start, paying each time.
+		finished.Output, finished.Error = nil, fmt.Sprintf("result too large to store: %v", err)
+		next = rc.task.Clone()
+		if err := next.Apply(finished); err != nil {
+			return err
+		}
+		_, err = rc.relay.append(ctx, rc.task.ID, rc.task.Version, finished)
+	}
+	if err != nil {
 		// ErrConflict here means another process wrote to this task.
 		// With one process that would be a bug; with SQS workers it is
 		// the signal "someone else owns this task".

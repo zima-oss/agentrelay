@@ -49,9 +49,53 @@ type Config struct {
 	Model string
 	// AgentRuns bounds the sandbox runs of one solve (AGENTRELAY_AGENT_RUNS).
 	AgentRuns int
+	// DynamoDBTable, when set, keeps events in that DynamoDB table instead
+	// of DataFile (AGENTRELAY_DYNAMODB_TABLE). Region and credentials come
+	// from the AWS SDK's own chain (AWS_REGION, AWS_PROFILE, a role).
+	DynamoDBTable string
+	// SQSQueueURL, when set, hands tasks to workers through that SQS queue
+	// instead of the in-process one (AGENTRELAY_SQS_QUEUE_URL).
+	SQSQueueURL string
+	// Mode is how the binary runs (AGENTRELAY_MODE): ModeLocal, a server with
+	// its own workers; ModeLambdaHTTP, the Function URL handler; ModeLambdaWorker,
+	// the SQS-fed worker.
+	Mode string
+	// AuthToken, when set, is required as "Authorization: Bearer <token>" on
+	// every request but GET /healthz (AGENTRELAY_AUTH_TOKEN, or from SecretARN).
+	// ModeLambdaHTTP refuses to start without one: its URL is public.
+	AuthToken Secret
+	// SecretARN names a Secrets Manager secret, a JSON object with
+	// "anthropic_api_key" and "auth_token", read once at start-up
+	// (AGENTRELAY_SECRET_ARN). It fills the two settings left unset.
+	SecretARN string
+	// Sandbox is where run_code runs (AGENTRELAY_SANDBOX): "docker" on this
+	// machine, or "ecs", one Fargate task per run (see ECS).
+	Sandbox string
+	// ECS configures the Fargate sandbox (AGENTRELAY_ECS_*).
+	ECS ECS
+	// XRayLogGroup, when traces go to X-Ray's OTLP endpoint, is the log group
+	// X-Ray writes the spans to (AGENTRELAY_XRAY_LOG_GROUP).
+	XRayLogGroup string
 	// AllowedHosts are more host names clients use (AGENTRELAY_ALLOWED_HOSTS, comma-separated).
 	// See Hosts: a request naming any other host is refused.
 	AllowedHosts []string
+}
+
+// The run modes.
+const (
+	ModeLocal        = "local"
+	ModeLambdaHTTP   = "lambda-http"
+	ModeLambdaWorker = "lambda-worker"
+)
+
+// ECS holds the Fargate sandbox's settings, all made by Terraform.
+type ECS struct {
+	Cluster       string   // AGENTRELAY_ECS_CLUSTER
+	TaskPython    string   // AGENTRELAY_ECS_TASK_PYTHON: task definition family or ARN
+	TaskNode      string   // AGENTRELAY_ECS_TASK_NODE
+	Subnets       []string // AGENTRELAY_ECS_SUBNETS, comma-separated
+	SecurityGroup string   // AGENTRELAY_ECS_SECURITY_GROUP
+	LogGroup      string   // AGENTRELAY_ECS_LOG_GROUP: where the tasks' output lands
 }
 
 // Default returns the settings used when no variable is set.
@@ -71,6 +115,8 @@ func Default() Config {
 		AnthropicBaseURL: "https://api.anthropic.com",
 		Model:            "claude-opus-5-5",
 		AgentRuns:        3,
+		Mode:             ModeLocal,
+		Sandbox:          "docker",
 	}
 }
 
@@ -189,6 +235,19 @@ func Load(getenv func(string) string) (Config, error) {
 	if model, ok := lookup(getenv, "AGENTRELAY_MODEL"); ok {
 		cfg.Model = model
 	}
+	errs = append(errs, loadRunSettings(getenv, &cfg)...)
+	if table, ok := lookup(getenv, "AGENTRELAY_DYNAMODB_TABLE"); ok {
+		if !validTableName(table) {
+			errs = append(errs, fmt.Errorf("AGENTRELAY_DYNAMODB_TABLE: %q is not a DynamoDB table name", table))
+		}
+		cfg.DynamoDBTable = table
+	}
+	if queueURL, ok := lookup(getenv, "AGENTRELAY_SQS_QUEUE_URL"); ok {
+		if parsed, err := url.Parse(queueURL); err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+			errs = append(errs, fmt.Errorf("AGENTRELAY_SQS_QUEUE_URL: want an https queue URL, got %q", queueURL))
+		}
+		cfg.SQSQueueURL = queueURL
+	}
 	if name, ok := lookup(getenv, "OTEL_SERVICE_NAME"); ok {
 		cfg.ServiceName = name
 	}
@@ -214,8 +273,8 @@ func parseHosts(value string) ([]string, error) {
 	var hosts []string
 	for host := range strings.SplitSeq(value, ",") {
 		host = strings.ToLower(strings.TrimSpace(host))
-		if host == "" || strings.ContainsAny(host, ":/@ \t") {
-			return nil, errors.New("want host names separated by commas, with no port, scheme or path")
+		if host == "" || strings.ContainsAny(host, ":/@ \t") || strings.Contains(strings.TrimPrefix(host, "*."), "*") || host == "*." {
+			return nil, errors.New("want host names separated by commas (or *.domain), with no port, scheme or path")
 		}
 		hosts = append(hosts, host)
 	}
@@ -226,4 +285,108 @@ func parseHosts(value string) ([]string, error) {
 func lookup(getenv func(string) string, key string) (string, bool) {
 	v := strings.TrimSpace(getenv(key))
 	return v, v != ""
+}
+
+// validTableName follows DynamoDB's rule: 3 to 255 of a-z A-Z 0-9 _ - .
+func validTableName(name string) bool {
+	if len(name) < 3 || len(name) > 255 {
+		return false
+	}
+	for _, r := range name {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// MinECSTaskTimeout is the shortest task timeout that leaves a Fargate
+// sandbox run time to start.
+const MinECSTaskTimeout = 2 * time.Minute
+
+// UsesAWS reports whether any setting needs AWS credentials.
+func (c Config) UsesAWS() bool {
+	return c.DynamoDBTable != "" || c.SQSQueueURL != "" || c.SecretARN != "" || c.Sandbox == "ecs" || c.TracesToXRay()
+}
+
+// TracesToXRay reports whether the traces endpoint is X-Ray's OTLP endpoint,
+// which takes only requests signed with AWS credentials.
+func (c Config) TracesToXRay() bool {
+	parsed, err := url.Parse(c.TraceEndpoint)
+	return err == nil && strings.HasPrefix(parsed.Hostname(), "xray.") && strings.HasSuffix(parsed.Hostname(), ".amazonaws.com")
+}
+
+// loadRunSettings reads the run mode, auth, secret, sandbox and X-Ray settings.
+func loadRunSettings(getenv func(string) string, cfg *Config) []error {
+	var errs []error
+	if mode, ok := lookup(getenv, "AGENTRELAY_MODE"); ok {
+		switch mode {
+		case ModeLocal, ModeLambdaHTTP, ModeLambdaWorker:
+			cfg.Mode = mode
+		default:
+			errs = append(errs, fmt.Errorf("AGENTRELAY_MODE: want %s, %s or %s, got %q", ModeLocal, ModeLambdaHTTP, ModeLambdaWorker, mode))
+		}
+	}
+	if token, ok := lookup(getenv, "AGENTRELAY_AUTH_TOKEN"); ok {
+		if len(token) < 16 {
+			errs = append(errs, errors.New("AGENTRELAY_AUTH_TOKEN: at least 16 characters"))
+		}
+		cfg.AuthToken = NewSecret(token)
+	}
+	if arn, ok := lookup(getenv, "AGENTRELAY_SECRET_ARN"); ok {
+		if !strings.HasPrefix(arn, "arn:aws:secretsmanager:") {
+			errs = append(errs, fmt.Errorf("AGENTRELAY_SECRET_ARN: want a Secrets Manager ARN, got %q", arn))
+		}
+		cfg.SecretARN = arn
+	}
+	if cfg.Mode == ModeLambdaHTTP && !cfg.AuthToken.IsSet() && cfg.SecretARN == "" {
+		errs = append(errs, errors.New("AGENTRELAY_MODE=lambda-http needs AGENTRELAY_AUTH_TOKEN or AGENTRELAY_SECRET_ARN: the URL is public"))
+	}
+	if sandbox, ok := lookup(getenv, "AGENTRELAY_SANDBOX"); ok {
+		switch sandbox {
+		case "docker", "ecs":
+			cfg.Sandbox = sandbox
+		default:
+			errs = append(errs, fmt.Errorf("AGENTRELAY_SANDBOX: want docker or ecs, got %q", sandbox))
+		}
+	}
+	ecs := []struct {
+		name string
+		dst  *string
+	}{
+		{"AGENTRELAY_ECS_CLUSTER", &cfg.ECS.Cluster},
+		{"AGENTRELAY_ECS_TASK_PYTHON", &cfg.ECS.TaskPython},
+		{"AGENTRELAY_ECS_TASK_NODE", &cfg.ECS.TaskNode},
+		{"AGENTRELAY_ECS_SECURITY_GROUP", &cfg.ECS.SecurityGroup},
+		{"AGENTRELAY_ECS_LOG_GROUP", &cfg.ECS.LogGroup},
+	}
+	for _, setting := range ecs {
+		value, ok := lookup(getenv, setting.name)
+		if ok {
+			*setting.dst = value
+		}
+		if cfg.Sandbox == "ecs" && value == "" {
+			errs = append(errs, fmt.Errorf("%s: required with AGENTRELAY_SANDBOX=ecs", setting.name))
+		}
+	}
+	if subnets, ok := lookup(getenv, "AGENTRELAY_ECS_SUBNETS"); ok {
+		for subnet := range strings.SplitSeq(subnets, ",") {
+			if subnet = strings.TrimSpace(subnet); subnet != "" {
+				cfg.ECS.Subnets = append(cfg.ECS.Subnets, subnet)
+			}
+		}
+	}
+	if cfg.Sandbox == "ecs" && len(cfg.ECS.Subnets) == 0 {
+		errs = append(errs, errors.New("AGENTRELAY_ECS_SUBNETS: required with AGENTRELAY_SANDBOX=ecs"))
+	}
+	// A Fargate task needs tens of seconds to start: a short task timeout
+	// would end every run_code before its code runs.
+	if cfg.Sandbox == "ecs" && cfg.TaskTimeout < MinECSTaskTimeout {
+		errs = append(errs, fmt.Errorf("AGENTRELAY_TASK_TIMEOUT: at least %s with AGENTRELAY_SANDBOX=ecs, got %s", MinECSTaskTimeout, cfg.TaskTimeout))
+	}
+	if group, ok := lookup(getenv, "AGENTRELAY_XRAY_LOG_GROUP"); ok {
+		cfg.XRayLogGroup = group
+	}
+	return errs
 }

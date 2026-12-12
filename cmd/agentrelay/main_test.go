@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+
+	"github.com/zima-oss/agentrelay/internal/config"
 	"github.com/zima-oss/agentrelay/internal/task"
 )
 
@@ -342,5 +345,88 @@ func TestSolveIsOnWithAKeyThatNeverLogs(t *testing.T) {
 	}
 	if strings.Contains(out, key) {
 		t.Fatal("the API key is in the logs")
+	}
+}
+
+// With a token, every route but the health check wants it: the same
+// handler serves the Function URL on Lambda.
+func TestAuthTokenGuardsTheRoutes(t *testing.T) {
+	base, stop := start(t, map[string]string{
+		"AGENTRELAY_ADDR": "127.0.0.1:0", "AGENTRELAY_DATA_FILE": "memory",
+		"AGENTRELAY_AUTH_TOKEN": "0123456789abcdef-token",
+	})
+	defer stop()
+	call := func(method, path, token string) int {
+		req, err := http.NewRequestWithContext(t.Context(), method, base+path, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := call(http.MethodPost, "/mcp", ""); code != http.StatusUnauthorized {
+		t.Errorf("MCP without a token: %d", code)
+	}
+	if code := call(http.MethodGet, "/v1/tasks/x", "wrong-token-wrong-token"); code != http.StatusUnauthorized {
+		t.Errorf("wrong token: %d", code)
+	}
+	if code := call(http.MethodGet, "/v1/tasks/x", "0123456789abcdef-token"); code != http.StatusNotFound {
+		t.Errorf("right token: %d, want 404 from the route", code)
+	}
+	if code := call(http.MethodGet, "/healthz", ""); code != http.StatusOK {
+		t.Errorf("health: %d", code)
+	}
+}
+
+// lambda-http refuses to start without a token: its URL is public.
+func TestLambdaHTTPNeedsAToken(t *testing.T) {
+	err := run(t.Context(), func(k string) string {
+		return map[string]string{"AGENTRELAY_MODE": "lambda-http", "AGENTRELAY_DATA_FILE": "memory"}[k]
+	}, io.Discard, nil)
+	if err == nil || !strings.Contains(err.Error(), "public") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+type secretValue string
+
+func (v secretValue) GetSecretValue(context.Context, *secretsmanager.GetSecretValueInput, ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error) {
+	value := string(v)
+	return &secretsmanager.GetSecretValueOutput{SecretString: &value}, nil
+}
+
+// The secret fills what the environment left unset, and lambda-http still
+// refuses to start when the token it ends up with is missing or short.
+func TestApplySecrets(t *testing.T) {
+	const arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:x"
+	for name, test := range map[string]struct {
+		mode, envToken, secret, wantToken, wantKey, wantErr string
+	}{
+		"secret fills both":  {config.ModeLambdaHTTP, "", `{"anthropic_api_key":"sk-1","auth_token":"0123456789abcdef"}`, "0123456789abcdef", "sk-1", ""}, // gitleaks:allow (test value)
+		"environment wins":   {config.ModeLambdaHTTP, "fedcba9876543210", `{"auth_token":"0123456789abcdef"}`, "fedcba9876543210", "", ""},                // gitleaks:allow (test value)
+		"no token in secret": {config.ModeLambdaHTTP, "", `{"anthropic_api_key":"sk-1"}`, "", "", "public"},
+		"short token":        {config.ModeLambdaHTTP, "", `{"auth_token":"short"}`, "", "", "public"},
+		"worker needs none":  {config.ModeLambdaWorker, "", `{"anthropic_api_key":"sk-1"}`, "", "sk-1", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Config{Mode: test.mode, SecretARN: arn, AuthToken: config.NewSecret(test.envToken)}
+			err := applySecrets(t.Context(), &cfg, secretValue(test.secret))
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("err %v, want %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil || cfg.AuthToken.Reveal() != test.wantToken || cfg.AnthropicKey.Reveal() != test.wantKey {
+				t.Fatalf("err %v, token %q, key %q", err, cfg.AuthToken.Reveal(), cfg.AnthropicKey.Reveal())
+			}
+		})
 	}
 }

@@ -1,10 +1,13 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -599,5 +602,31 @@ func TestToolTimeoutExtendsTheTask(t *testing.T) {
 	}
 	if got := time.Duration(left.Load()); got < 30*time.Minute {
 		t.Fatalf("the tool had %s left; want about the tool's hour, not the relay's second", got)
+	}
+}
+
+// smallStore refuses, as DynamoDB does over 400 KB, any ToolCallFinished
+// that carries an output.
+type smallStore struct{ eventstore.Store }
+
+func (s smallStore) Append(ctx context.Context, stream string, expected int64, events ...eventstore.Event) (int64, error) {
+	for _, event := range events {
+		if event.Type == task.TypeToolCallFinished && bytes.Contains(event.Data, []byte(`"output"`)) {
+			return 0, fmt.Errorf("%w: test limit", eventstore.ErrTooLarge)
+		}
+	}
+	return s.Store.Append(ctx, stream, expected, events...)
+}
+
+// A result the store cannot keep is recorded as a failed call, so the task
+// ends instead of running again on every retry and restart.
+func TestResultTooLargeFailsTheCall(t *testing.T) {
+	r := newRelay(t, smallStore{memory.New()}, Options{})
+	got, _, err := submitAndRun(context.Background(), r, SubmitRequest{Calls: calls("sha256", `{"text":"abc"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != task.StatusFailed || !strings.Contains(got.Calls[0].Error, "too large") {
+		t.Fatalf("status %s, call error %q; want failed, too large", got.Status, got.Calls[0].Error)
 	}
 }

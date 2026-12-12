@@ -2,7 +2,8 @@
 // exporter, configured by the standard OTEL_* variables (see config).
 //
 // One config for every place: locally the endpoint is Jaeger (`just
-// jaeger`), on AWS an ADOT collector that forwards to X-Ray.
+// jaeger`), on AWS X-Ray's own OTLP endpoint, with requests signed by
+// SigV4 (sigv4.go): no collector, no layer.
 // With no endpoint, tracing is off and costs nothing: a no-op provider.
 //
 // The provider is passed around as a value (relay.Options.Tracer, ...), not
@@ -32,15 +33,18 @@ var Propagator propagation.TextMapPropagator = propagation.NewCompositeTextMapPr
 type Telemetry struct {
 	Provider trace.TracerProvider
 	shutdown func(context.Context) error
+	flush    func(context.Context) error
 }
 
 // New builds the provider. endpoint is the full OTLP/HTTP traces URL
 // (http://127.0.0.1:4318/v1/traces); empty turns tracing off.
-func New(ctx context.Context, endpoint, service, version string) (*Telemetry, error) {
+// More exporter options (a signing HTTP client, headers) go in opts.
+func New(ctx context.Context, endpoint, service, version string, opts ...otlptracehttp.Option) (*Telemetry, error) {
 	if endpoint == "" {
-		return &Telemetry{Provider: noop.NewTracerProvider(), shutdown: func(context.Context) error { return nil }}, nil
+		nothing := func(context.Context) error { return nil }
+		return &Telemetry{Provider: noop.NewTracerProvider(), shutdown: nothing, flush: nothing}, nil
 	}
-	exporter, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(endpoint))
+	exporter, err := otlptracehttp.New(ctx, append([]otlptracehttp.Option{otlptracehttp.WithEndpointURL(endpoint)}, opts...)...)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: OTLP exporter: %w", err)
 	}
@@ -54,7 +58,7 @@ func New(ctx context.Context, endpoint, service, version string) (*Telemetry, er
 			attribute.String("service.version", version),
 		)),
 	)
-	return &Telemetry{Provider: provider, shutdown: provider.Shutdown}, nil
+	return &Telemetry{Provider: provider, shutdown: provider.Shutdown, flush: provider.ForceFlush}, nil
 }
 
 // Tracer returns a named tracer (the name is the instrumenting package).
@@ -65,6 +69,16 @@ func (t *Telemetry) Tracer(name string) trace.Tracer { return t.Provider.Tracer(
 func (t *Telemetry) Shutdown(ctx context.Context) error {
 	if err := t.shutdown(ctx); err != nil {
 		return fmt.Errorf("telemetry: shutdown: %w", err)
+	}
+	return nil
+}
+
+// Flush sends the spans queued so far and waits for the export. On Lambda
+// it runs at the end of every invocation: the process is frozen as soon as
+// the handler returns, and a background batcher would not get to send.
+func (t *Telemetry) Flush(ctx context.Context) error {
+	if err := t.flush(ctx); err != nil {
+		return fmt.Errorf("telemetry: flush: %w", err)
 	}
 	return nil
 }

@@ -71,7 +71,7 @@ func connectTraced(t *testing.T, tracer trace.Tracer) *mcp.ClientSession {
 			t.Error(err)
 		}
 	})
-	srv := httptest.NewServer(Handler(NewServer(rl, "test", slog.New(slog.DiscardHandler), tracer), slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(Handler(NewServer(rl, "test", slog.New(slog.DiscardHandler), tracer, 0), slog.New(slog.DiscardHandler)))
 	t.Cleanup(srv.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

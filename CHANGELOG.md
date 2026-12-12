@@ -7,6 +7,30 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- AWS compute (ADR 0012): run modes `AGENTRELAY_MODE=local|lambda-http|lambda-worker` in one
+  binary; `internal/awslambda` serves the same handler from Function URL events and runs tasks
+  from SQS events (`ReportBatchItemFailures`). Bearer-token auth (`AGENTRELAY_AUTH_TOKEN`,
+  constant-time) and `*.domain` allowed hosts. Secrets from Secrets Manager
+  (`AGENTRELAY_SECRET_ARN`, `internal/secrets`). Traces straight to X-Ray's OTLP endpoint,
+  SigV4-signed (`telemetry.SigV4`), flushed after every invocation.
+- Fargate sandbox `internal/sandbox/ecs` (`AGENTRELAY_SANDBOX=ecs`): one `RunTask` per run, a
+  wrapper that keeps stdout and stderr apart through the log driver, `StopTask` on cancel, code
+  capped by ECS's 8192-character overrides. The wrapper runs on the real images under
+  `just test-docker`; the contract on Fargate under `just test-aws-sandbox` (by hand).
+- Terraform: two Lambda functions (arm64) with a public Function URL and an SQS event source
+  mapping, a secret, an isolated sandbox VPC with endpoints behind `sandbox_enabled` (the one
+  hourly cost, $0.03/h), ECR repositories, an ECS cluster and task definitions, least-privilege
+  roles. `just lambda-build`, `just image-mirror`; `just tf-plan` takes `-var` arguments.
+
+- AWS data plane: event store adapter `internal/eventstore/dynamodb` (one transaction of
+  conditional writes per append, retried on `TransactionConflict`) and queue adapter
+  `internal/queue/sqs` (long polling, receive count as the attempt, DLQ), both passing the
+  shared contracts offline on fakes and, by hand, on real AWS (`just test-aws`, build tag `aws`).
+  Switched on by `AGENTRELAY_DYNAMODB_TABLE` and `AGENTRELAY_SQS_QUEUE_URL`.
+- Terraform in `infra/terraform`: on-demand DynamoDB table, SQS queue with a dead-letter queue,
+  a least-privilege IAM policy, an optional monthly budget; `us-east-1`, tag
+  `project=agentrelay`. `just tf-check` validates it; nothing is applied (ADR 0011).
+
 - The agent writes the code: LLM port `internal/llm` with a scripted fake (`llmtest`) and the
   Claude API adapter (`internal/llm/anthropic`, official Go SDK, `claude-opus-5-5`, server-side
   refusal fallbacks); the agent loop `internal/agent` (model writes code, sandbox runs it,

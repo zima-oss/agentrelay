@@ -8,13 +8,13 @@ step as an event, and can rebuild the task's state from those events at any
 time: after a restart, after a crash in the middle of a run, or on another
 machine.
 
-Status: experimental; runs locally.
+Status: experimental. Runs locally; the same binary is ready for AWS (Lambda behind a Function URL, run_code on Fargate, traces in X-Ray), with the Terraform written but not yet applied.
 
 ```
 agent ──MCP (Streamable HTTP)──┐
                                ├─> relay ──queue──> worker ──errgroup──> tools (sha256, text_stats, sleep, fail, run_code)
 client ──HTTP /v1/tasks────────┘     │                       └─> sandbox: docker run --network none
-                                     └──append──> event store (JSONL file now, DynamoDB next)
+                                     └──append──> event store (JSONL file or DynamoDB; queue in-process or SQS)
 ```
 
 ## Quick start
@@ -86,8 +86,17 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 just run
 Every request is one trace: `POST /mcp` → `mcp tools/call run_code` → `task.submit` →
 `task.run` → `tool run_code` → `sandbox.run`. The worker continues the submitter's trace from the
 `traceparent` stored in `TaskCreated`, so a task resumed after a restart joins the same trace.
-Without an endpoint tracing is off. On AWS the same variables point at an ADOT
-collector that forwards to X-Ray.
+Without an endpoint tracing is off. On AWS the traces endpoint is X-Ray's own OTLP endpoint
+(`https://xray.us-east-1.amazonaws.com/v1/traces`); requests are signed with SigV4 and the spans
+land in the log group `AGENTRELAY_XRAY_LOG_GROUP`.
+
+### On AWS
+
+Terraform in `infra/terraform` makes two Lambda functions from one binary: `http`, behind a public
+Function URL with a bearer token, and `worker`, fed by the SQS queue. `run_code` runs as one
+Fargate task per run in a VPC with no way out but the VPC endpoints for ECR and Logs. Idle it costs
+the secret's $0.40 a month; the endpoints the sandbox needs cost $0.03 an hour and are on only while
+`sandbox_enabled = true`. The design and its limits are in ADR 0012.
 
 ### The sandbox
 
@@ -126,7 +135,15 @@ code's result; the task fails only when the code could not run.
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Claude API URL; https only |
 | `AGENTRELAY_MODEL` | `claude-opus-5-5` | Claude model id |
 | `AGENTRELAY_AGENT_RUNS` | `3` | sandbox runs one `solve` may use, 1..64 |
-| `AGENTRELAY_ALLOWED_HOSTS` | (none) | more host names clients use, comma-separated; localhost, the listen host and IP addresses are always accepted, any other `Host` gets 421 |
+| `AGENTRELAY_DYNAMODB_TABLE` | (none) | keep events in this DynamoDB table instead of the file; region and credentials from the AWS SDK chain (`AWS_REGION`, `AWS_PROFILE`, a role) |
+| `AGENTRELAY_SQS_QUEUE_URL` | (none) | hand tasks to workers through this SQS queue (https URL) instead of the in-process queue |
+| `AGENTRELAY_ALLOWED_HOSTS` | (none) | more host names clients use, comma-separated; `*.example.com` accepts every name under it; localhost, the listen host and IP addresses are always accepted, any other `Host` gets 421 |
+| `AGENTRELAY_AUTH_TOKEN` | (none) | when set (16+ characters), every route but `/healthz` wants `Authorization: Bearer <token>` |
+| `AGENTRELAY_MODE` | `local` | `local` (HTTP server), `lambda-http` (Function URL; needs a token), `lambda-worker` (SQS events) |
+| `AGENTRELAY_SECRET_ARN` | (none) | Secrets Manager secret, JSON `{"anthropic_api_key", "auth_token"}`; fills those two when unset |
+| `AGENTRELAY_SANDBOX` | `docker` | `docker` or `ecs` (Fargate; needs the `AGENTRELAY_ECS_*` settings below) |
+| `AGENTRELAY_ECS_CLUSTER`, `_TASK_PYTHON`, `_TASK_NODE`, `_SUBNETS`, `_SECURITY_GROUP`, `_LOG_GROUP` | (none) | the Fargate sandbox: cluster, task definitions, network, log group (Terraform outputs `sandbox_env`) |
+| `AGENTRELAY_XRAY_LOG_GROUP` | (none) | with an X-Ray traces endpoint: the log group the spans go to |
 
 ## How it works
 
@@ -135,9 +152,10 @@ code's result; the task fails only when the code could not run.
   `TaskFailed`) and the state is a fold over them (`internal/task`).
 - **Optimistic locking.** Every append names the version it expects. A stale
   writer gets `ErrConflict` and nothing is written (port `internal/eventstore`,
-  adapters `file` and `memory`, one contract suite `eventstoretest`).
+  adapters `file`, `memory` and `dynamodb`, one contract suite `eventstoretest`).
+  On DynamoDB an append is one transaction of conditional writes (ADR 0011).
 - **Async tasks.** Submit records `TaskCreated` and puts the task id on a queue
-  (port `internal/queue`, adapter `inproc`); workers (`internal/worker`) claim
+  (port `internal/queue`, adapters `inproc` and `sqs`); workers (`internal/worker`) claim
   ids and run them. A message is only "task X has work": a duplicate costs one
   read, so at-least-once delivery is safe.
 - **Idempotency.** The task id is derived from the `Idempotency-Key`, so
@@ -165,6 +183,9 @@ just test                                                        # the tests alo
 just check                                                       # gofmt, tidy, vet, golangci-lint
 just security                                                    # govulncheck, gosec
 just test-docker                                                 # sandbox contract + e2e against Docker
+just tf-check                                                    # terraform fmt, validate, tflint (no AWS account)
+just tf-plan && just tf-apply                                    # by hand, after `aws login` (creates resources)
+just test-aws                                                    # DynamoDB + SQS contracts against real AWS, by hand
 just cross                                                       # build + vet for windows, linux, darwin (in just check)
 go test ./internal/task -run='^$' -fuzz=FuzzDecode -fuzztime=30s # fuzz the event decoder
 go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchmark
@@ -174,8 +195,6 @@ go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchm
 
 Ideas, not promises:
 
-- AWS data: DynamoDB event store, SQS queue, Terraform.
-- AWS compute: Lambda serving MCP, sandbox runs on Fargate `RunTask`, traces in X-Ray.
 - Release binaries with GoReleaser.
 - PostgreSQL event store.
 - An A2A server over the same task model.

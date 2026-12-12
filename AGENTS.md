@@ -36,6 +36,11 @@ just test-docker # sandbox contract + e2e against real Docker (by hand; pulls pi
 just fuzz FuzzDecode ./internal/task 30s
 just bench       # replay benchmark
 just test-anthropic   # real Claude API tests (by hand: needs ANTHROPIC_API_KEY, costs cents)
+just tf-check         # terraform fmt, validate, tflint (no AWS account needed)
+just test-aws         # DynamoDB + SQS contracts on real AWS (by hand, after an apply)
+just lambda-build     # the Lambda zip (linux/arm64 bootstrap) in dist/
+just image-mirror     # pinned sandbox images into the project's ECR (by hand, after an apply)
+just test-aws-sandbox # sandbox contract on real Fargate (by hand; needs sandbox_enabled=true)
 just release-check    # goreleaser check
 just release-snapshot # every release archive into dist/, nothing published
 ```

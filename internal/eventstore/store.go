@@ -23,6 +23,10 @@ import (
 // ErrConflict means the stream's current version is not the expected one.
 var ErrConflict = errors.New("eventstore: version conflict")
 
+// ErrTooLarge means an event is bigger than the store can keep in one
+// record (DynamoDB: 400 KB per item). Nothing is written.
+var ErrTooLarge = errors.New("eventstore: event too large")
+
 // ErrClosed is returned after Close.
 var ErrClosed = errors.New("eventstore: closed")
 

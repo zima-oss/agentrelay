@@ -47,13 +47,20 @@ task instead of running the calls again.`
 
 // NewServer builds the MCP server with its tools registered. tracer makes
 // one span per MCP method ("mcp tools/call run_code").
-func NewServer(rel *relay.Relay, version string, log *slog.Logger, tracer trace.Tracer) *mcp.Server {
+//
+// runCodeWait is how long run_code waits for its task before it answers
+// with the task still open: 0 means sandbox.MaxTimeout+10s, enough for a
+// local container. A Fargate task needs about a minute to start.
+func NewServer(rel *relay.Relay, version string, log *slog.Logger, tracer trace.Tracer, runCodeWait time.Duration) *mcp.Server {
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: "agentrelay", Version: version},
 		&mcp.ServerOptions{Instructions: instructions},
 	)
 	server.AddReceivingMiddleware(traceMethods(tracer))
-	hdl := &handlers{relay: rel, log: log}
+	if runCodeWait <= 0 {
+		runCodeWait = sandbox.MaxTimeout + 10*time.Second
+	}
+	hdl := &handlers{relay: rel, log: log, runCodeWait: runCodeWait}
 
 	// mcp.AddTool is generic: the SDK derives the JSON Schema of the input
 	// and output from the Go types (field names from `json` tags,
@@ -201,8 +208,9 @@ func schemaFor[Shape any](raw *jsonschema.Schema) *jsonschema.Schema {
 }
 
 type handlers struct {
-	relay *relay.Relay
-	log   *slog.Logger
+	relay       *relay.Relay
+	log         *slog.Logger
+	runCodeWait time.Duration
 }
 
 // ---- inputs and outputs (their Go types are the MCP schemas) ----
@@ -362,7 +370,7 @@ func (h *handlers) runCode(ctx context.Context, _ *mcp.CallToolRequest, input Ru
 	// The sandbox bounds the run (sandbox.MaxTimeout); waiting a little
 	// longer covers the queue and the container start. If the task is still
 	// open after that, the answer says so and get_task can pick it up.
-	waitCtx, cancel := context.WithTimeout(ctx, sandbox.MaxTimeout+10*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, h.runCodeWait)
 	defer cancel()
 	if tsk, err = h.relay.Wait(waitCtx, tsk.ID); err != nil {
 		return nil, RunCodeOutput{}, h.clientError(ctx, err)

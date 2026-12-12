@@ -80,6 +80,60 @@ func TestLoad(t *testing.T) {
 			},
 		},
 		{
+			name: "on Lambda with a Fargate sandbox",
+			env: map[string]string{
+				"AGENTRELAY_MODE": "lambda-http", "AGENTRELAY_SECRET_ARN": "arn:aws:secretsmanager:us-east-1:123456789012:secret:agentrelay-AbCdEf",
+				"AGENTRELAY_SANDBOX": "ecs", "AGENTRELAY_ECS_CLUSTER": "agentrelay", "AGENTRELAY_ECS_TASK_PYTHON": "agentrelay-python",
+				"AGENTRELAY_ECS_TASK_NODE": "agentrelay-node", "AGENTRELAY_ECS_SUBNETS": "subnet-1, subnet-2",
+				"AGENTRELAY_ECS_SECURITY_GROUP": "sg-1", "AGENTRELAY_ECS_LOG_GROUP": "/agentrelay/sandbox",
+				"AGENTRELAY_XRAY_LOG_GROUP": "/agentrelay/spans", "AGENTRELAY_ALLOWED_HOSTS": "*.lambda-url.us-east-1.on.aws",
+				"AGENTRELAY_TASK_TIMEOUT": "300s",
+			},
+			want: func(c *Config) {
+				c.Mode = ModeLambdaHTTP
+				c.SecretARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:agentrelay-AbCdEf"
+				c.Sandbox = "ecs"
+				c.ECS = ECS{Cluster: "agentrelay", TaskPython: "agentrelay-python", TaskNode: "agentrelay-node",
+					Subnets: []string{"subnet-1", "subnet-2"}, SecurityGroup: "sg-1", LogGroup: "/agentrelay/sandbox"}
+				c.XRayLogGroup = "/agentrelay/spans"
+				c.AllowedHosts = []string{"*.lambda-url.us-east-1.on.aws"}
+				c.TaskTimeout = 300 * time.Second
+			},
+		},
+		{
+			name: "a public URL needs a token; ecs needs its settings",
+			env: map[string]string{"AGENTRELAY_MODE": "lambda-http", "AGENTRELAY_SANDBOX": "ecs", "AGENTRELAY_AUTH_TOKEN": "short",
+				"AGENTRELAY_ALLOWED_HOSTS": "*.", "AGENTRELAY_SECRET_ARN": "secret"},
+			wantErr: []string{"AGENTRELAY_AUTH_TOKEN", "AGENTRELAY_ECS_CLUSTER", "AGENTRELAY_ECS_SUBNETS",
+				"AGENTRELAY_ALLOWED_HOSTS", "AGENTRELAY_SECRET_ARN", "AGENTRELAY_TASK_TIMEOUT: at least 2m0s"},
+		},
+		{
+			name:    "lambda-http without any token",
+			env:     map[string]string{"AGENTRELAY_MODE": "lambda-http"},
+			wantErr: []string{"the URL is public"},
+		},
+		{
+			name:    "unknown mode and sandbox",
+			env:     map[string]string{"AGENTRELAY_MODE": "k8s", "AGENTRELAY_SANDBOX": "vm"},
+			wantErr: []string{"AGENTRELAY_MODE", "AGENTRELAY_SANDBOX"},
+		},
+		{
+			name: "AWS data plane",
+			env: map[string]string{
+				"AGENTRELAY_DYNAMODB_TABLE": "agentrelay-events",
+				"AGENTRELAY_SQS_QUEUE_URL":  "https://sqs.us-east-1.amazonaws.com/123456789012/agentrelay-tasks",
+			},
+			want: func(c *Config) {
+				c.DynamoDBTable = "agentrelay-events"
+				c.SQSQueueURL = "https://sqs.us-east-1.amazonaws.com/123456789012/agentrelay-tasks"
+			},
+		},
+		{
+			name:    "bad AWS names",
+			env:     map[string]string{"AGENTRELAY_DYNAMODB_TABLE": "no spaces", "AGENTRELAY_SQS_QUEUE_URL": "sqs/tasks"},
+			wantErr: []string{"AGENTRELAY_DYNAMODB_TABLE", "AGENTRELAY_SQS_QUEUE_URL"},
+		},
+		{
 			name: "Claude API settings",
 			env: map[string]string{
 				"ANTHROPIC_API_KEY": "sk-ant-xyz", "ANTHROPIC_BASE_URL": "https://proxy.internal/anthropic",
@@ -174,6 +228,21 @@ func TestHosts(t *testing.T) {
 	for _, want := range []string{"localhost", "svc.internal", "api.example.com"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("Hosts() = %v: %s missing", got, want)
+		}
+	}
+}
+
+// The X-Ray endpoint is recognised by its host, with or without a port.
+func TestTracesToXRay(t *testing.T) {
+	for endpoint, want := range map[string]bool{
+		"https://xray.us-east-1.amazonaws.com/v1/traces":     true,
+		"https://xray.us-east-1.amazonaws.com:443/v1/traces": true,
+		"http://127.0.0.1:4318/v1/traces":                    false,
+		"https://xray.example.com/v1/traces":                 false,
+		"":                                                   false,
+	} {
+		if got := (Config{TraceEndpoint: endpoint}).TracesToXRay(); got != want {
+			t.Errorf("%q: %v, want %v", endpoint, got, want)
 		}
 	}
 }
