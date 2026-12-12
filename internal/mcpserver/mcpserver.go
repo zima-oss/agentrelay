@@ -24,6 +24,9 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/zima-oss/agentrelay/internal/relay"
 	"github.com/zima-oss/agentrelay/internal/sandbox"
@@ -39,12 +42,14 @@ for it to finish. run_code runs one snippet and waits for its output.
 Pass an idempotency_key when you may retry: the same key returns the same
 task instead of running the calls again.`
 
-// NewServer builds the MCP server with its tools registered.
-func NewServer(rel *relay.Relay, version string, log *slog.Logger) *mcp.Server {
+// NewServer builds the MCP server with its tools registered. tracer makes
+// one span per MCP method ("mcp tools/call run_code").
+func NewServer(rel *relay.Relay, version string, log *slog.Logger, tracer trace.Tracer) *mcp.Server {
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: "agentrelay", Version: version},
 		&mcp.ServerOptions{Instructions: instructions},
 	)
+	server.AddReceivingMiddleware(traceMethods(tracer))
 	hdl := &handlers{relay: rel, log: log}
 
 	// mcp.AddTool is generic: the SDK derives the JSON Schema of the input
@@ -88,6 +93,32 @@ func NewServer(rel *relay.Relay, version string, log *slog.Logger) *mcp.Server {
 		}, hdl.runCode)
 	}
 	return server
+}
+
+// traceMethods is SDK middleware: it wraps every incoming MCP method in a
+// span. The HTTP span alone says only "POST /mcp"; this one says which
+// method and which tool, and the relay's spans nest under it.
+func traceMethods(tracer trace.Tracer) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			name := "mcp " + method
+			attrs := []attribute.KeyValue{attribute.String("mcp.method", method)}
+			if call, ok := req.(*mcp.CallToolRequest); ok && call.Params != nil {
+				name += " " + call.Params.Name
+				attrs = append(attrs, attribute.String("mcp.tool", call.Params.Name))
+			}
+			ctx, span := tracer.Start(ctx, name, trace.WithAttributes(attrs...))
+			defer span.End()
+			result, err := next(ctx, method, req)
+			if err != nil {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			} else if toolResult, ok := result.(*mcp.CallToolResult); ok && toolResult.IsError {
+				span.SetStatus(codes.Error, "tool returned an error")
+			}
+			return result, err
+		}
+	}
 }
 
 // Handler serves MCP over Streamable HTTP.

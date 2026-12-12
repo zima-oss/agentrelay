@@ -80,6 +80,27 @@ func TestLoad(t *testing.T) {
 			},
 		},
 		{
+			name: "OTLP base endpoint gets the traces path",
+			env:  map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318/", "OTEL_SERVICE_NAME": "relay-dev"},
+			want: func(c *Config) {
+				c.TraceEndpoint = "http://127.0.0.1:4318/v1/traces"
+				c.ServiceName = "relay-dev"
+			},
+		},
+		{
+			name: "OTLP traces endpoint wins and is used as is",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_ENDPOINT":        "http://ignored:4318",
+				"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://collector.internal/custom",
+			},
+			want: func(c *Config) { c.TraceEndpoint = "https://collector.internal/custom" },
+		},
+		{
+			name:    "OTLP endpoint must be a URL",
+			env:     map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "localhost:4318"},
+			wantErr: []string{"OTEL_EXPORTER_OTLP_ENDPOINT"},
+		},
+		{
 			name:    "parallelism out of range",
 			env:     map[string]string{"AGENTRELAY_MAX_PARALLEL": "65"},
 			wantErr: []string{"outside 1..64"},

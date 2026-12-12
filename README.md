@@ -62,6 +62,19 @@ these MCP tools:
 | `get_task_events` | raw event history |
 | `run_code` | run one Python or Node snippet in the sandbox; recorded as a one-call task |
 
+### Traces
+
+```bash
+just jaeger                                                   # Jaeger, UI on http://127.0.0.1:16686
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 just run
+```
+
+Every request is one trace: `POST /mcp` → `mcp tools/call run_code` → `task.submit` →
+`task.run` → `tool run_code` → `sandbox.run`. The worker continues the submitter's trace from the
+`traceparent` stored in `TaskCreated`, so a task resumed after a restart joins the same trace.
+Without an endpoint tracing is off. On AWS the same variables point at an ADOT
+collector that forwards to X-Ray.
+
 ### The sandbox
 
 `run_code` starts a fresh container per run (`internal/sandbox/docker`): no network, read-only
@@ -92,6 +105,9 @@ code's result; the task fails only when the code could not run.
 | `AGENTRELAY_SHUTDOWN_TIMEOUT` | `10s` | grace period on SIGTERM: requests and running tasks get this long |
 | `AGENTRELAY_LOG_LEVEL` | `info` | `debug` also logs each MCP method |
 | `AGENTRELAY_LOG_FORMAT` | `json` | `json` or `text` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | (none) | OTLP/HTTP base URL (`/v1/traces` is added); unset means no tracing |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | (none) | full traces URL; wins over the base URL |
+| `OTEL_SERVICE_NAME` | `agentrelay` | service name in traces |
 | `AGENTRELAY_ALLOWED_HOSTS` | (none) | more host names clients use, comma-separated; localhost, the listen host and IP addresses are always accepted, any other `Host` gets 421 |
 
 ## How it works
@@ -131,6 +147,7 @@ just test                                                        # the tests alo
 just check                                                       # gofmt, tidy, vet, golangci-lint
 just security                                                    # govulncheck, gosec
 just test-docker                                                 # sandbox contract + e2e against Docker
+just cross                                                       # build + vet for windows, linux, darwin (in just check)
 go test ./internal/task -run='^$' -fuzz=FuzzDecode -fuzztime=30s # fuzz the event decoder
 go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchmark
 ```
@@ -139,7 +156,6 @@ go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchm
 
 Ideas, not promises:
 
-- Traces: OpenTelemetry, Jaeger locally.
 - The agent writes the code: an LLM port with a fake and one real model.
 - AWS data: DynamoDB event store, SQS queue, Terraform.
 - AWS compute: Lambda serving MCP, sandbox runs on Fargate `RunTask`, traces in X-Ray.

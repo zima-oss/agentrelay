@@ -15,6 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
@@ -50,6 +55,9 @@ type Options struct {
 	NewID       func() string    // id for tasks without an idempotency key
 	// PollInterval is how often Wait re-reads a task; default 50ms.
 	PollInterval time.Duration
+	// Tracer makes the spans task.submit, task.run and one per tool call;
+	// default a no-op tracer.
+	Tracer trace.Tracer
 }
 
 // Relay runs tasks. It is safe for concurrent use.
@@ -58,6 +66,7 @@ type Relay struct {
 	queue       queue.Queue
 	tools       *tools.Registry
 	poll        time.Duration
+	tracer      trace.Tracer
 	maxParallel int
 	taskTimeout time.Duration
 	log         *slog.Logger
@@ -83,7 +92,7 @@ func New(opts Options) (*Relay, error) {
 		return nil, errors.New("relay: Store, Queue and Tools are required")
 	}
 	rly := &Relay{
-		store: opts.Store, queue: opts.Queue, tools: opts.Tools, poll: opts.PollInterval,
+		store: opts.Store, queue: opts.Queue, tools: opts.Tools, poll: opts.PollInterval, tracer: opts.Tracer,
 		maxParallel: opts.MaxParallel, taskTimeout: opts.TaskTimeout,
 		log: opts.Logger, now: opts.Now, newID: opts.NewID,
 	}
@@ -95,6 +104,9 @@ func New(opts Options) (*Relay, error) {
 	}
 	if rly.log == nil {
 		rly.log = slog.New(slog.DiscardHandler)
+	}
+	if rly.tracer == nil {
+		rly.tracer = noop.NewTracerProvider().Tracer("")
 	}
 	if rly.poll <= 0 {
 		rly.poll = defaultPollInterval
@@ -126,6 +138,11 @@ type SubmitRequest struct {
 // An existing task that is not finished is queued again, so a retried
 // Submit also restarts a task whose earlier message was lost.
 func (r *Relay) Submit(ctx context.Context, req SubmitRequest) (tsk *task.Task, created bool, err error) {
+	ctx, span := r.tracer.Start(ctx, "task.submit", trace.WithAttributes(attribute.Int("task.calls", len(req.Calls))))
+	defer func() {
+		span.SetAttributes(attribute.Bool("task.created", created))
+		endSpan(span, err)
+	}()
 	if r.base.Err() != nil {
 		return nil, false, ErrShuttingDown
 	}
@@ -133,10 +150,13 @@ func (r *Relay) Submit(ctx context.Context, req SubmitRequest) (tsk *task.Task, 
 	if req.IdempotencyKey != "" {
 		id = task.IDForKey(req.IdempotencyKey)
 	}
+	span.SetAttributes(attribute.String("task.id", id))
 	createdEvent, err := task.NewTask(id, req.IdempotencyKey, req.Calls, r.now())
 	if err != nil {
 		return nil, false, err
 	}
+	// The worker continues this trace from the stored context.
+	createdEvent.TraceParent = traceParent(ctx)
 	for index, call := range createdEvent.Calls {
 		if !r.tools.Has(call.Tool) {
 			return nil, false, fmt.Errorf("%w: call %d: %w %q", task.ErrInvalidRequest, index, tools.ErrUnknownTool, call.Tool)
@@ -307,6 +327,17 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 		return tsk, nil
 	}
 
+	// A worker's ctx carries no trace: continue the one that submitted the
+	// task, stored in TaskCreated. So the submit, the run and every tool
+	// call form one trace, even across a restart.
+	if !trace.SpanContextFromContext(ctx).IsValid() && tsk.TraceParent != "" {
+		ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": tsk.TraceParent})
+	}
+	ctx, span := r.tracer.Start(ctx, "task.run", trace.WithAttributes(
+		attribute.String("task.id", id), attribute.Int64("task.version", tsk.Version)))
+	var runErr error
+	defer func() { endSpan(span, runErr) }()
+
 	rec := &recorder{relay: r, ctx: ctx, task: tsk}
 	pending := tsk.PendingCalls()
 	r.log.InfoContext(ctx, "task run", "task_id", id, "pending_calls", len(pending), "version", tsk.Version)
@@ -328,7 +359,10 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 				return err
 			}
 			start := time.Now()
-			out, toolErr := r.tools.Call(groupCtx, call.Tool, call.Args)
+			callCtx, callSpan := r.tracer.Start(groupCtx, "tool "+call.Tool, trace.WithAttributes(
+				attribute.String("tool.name", call.Tool), attribute.Int("tool.call_index", callIndex)))
+			out, toolErr := r.tools.Call(callCtx, call.Tool, call.Args)
+			endSpan(callSpan, toolErr)
 			if toolErr != nil && interrupted(ctx, groupCtx) {
 				// Stopped from outside (shutdown, or a sibling's store
 				// failure), not by the tool and not by the task deadline.
@@ -355,10 +389,12 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 		// ToolCallFinished are retried by the next Run of this task.
 		if r.base.Err() != nil {
 			r.log.WarnContext(ctx, "task run interrupted by shutdown", "task_id", id)
-			return nil, fmt.Errorf("%w: task %s left open for resume", ErrShuttingDown, id)
+			runErr = fmt.Errorf("%w: task %s left open for resume", ErrShuttingDown, id)
+			return nil, runErr
 		}
 		r.log.ErrorContext(ctx, "task run aborted", "task_id", id, "err", werr)
-		return nil, fmt.Errorf("run task %s: %w", id, werr)
+		runErr = fmt.Errorf("run task %s: %w", id, werr)
+		return nil, runErr
 	}
 
 	// Every call has a result, or the deadline cut the run short.
@@ -372,10 +408,31 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 		closing = task.TaskFailed{Reason: fmt.Sprintf("task timed out after %s", r.taskTimeout), At: r.now().UTC()}
 	}
 	if err := rec.record(closing); err != nil {
-		return nil, fmt.Errorf("finish task %s: %w", id, errors.Join(werr, err))
+		runErr = fmt.Errorf("finish task %s: %w", id, errors.Join(werr, err))
+		return nil, runErr
 	}
 	r.log.InfoContext(ctx, "task finished", "task_id", id, "status", rec.task.Status, "version", rec.task.Version)
+	span.SetAttributes(attribute.String("task.status", string(rec.task.Status)))
 	return rec.task, nil
+}
+
+// endSpan marks a span failed when err is set, then ends it. A failed tool
+// call shows red in Jaeger with its error; the task's own span shows only
+// failures of the service (store, shutdown), not of the tools.
+func endSpan(span trace.Span, err error) {
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+}
+
+// traceParent returns ctx's W3C traceparent, or "" when ctx has no
+// recording span (tracing off).
+func traceParent(ctx context.Context) string {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	return carrier["traceparent"]
 }
 
 // interrupted reports whether the group was cancelled for a reason other

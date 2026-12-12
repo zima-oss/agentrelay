@@ -11,6 +11,10 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
 	"github.com/zima-oss/agentrelay/internal/queue/inproc"
@@ -23,6 +27,11 @@ import (
 // connect starts the MCP handler on a real HTTP server and connects the
 // SDK's own client to it over Streamable HTTP: the same path Claude Code uses.
 func connect(t *testing.T) *mcp.ClientSession {
+	t.Helper()
+	return connectTraced(t, noop.NewTracerProvider().Tracer(""))
+}
+
+func connectTraced(t *testing.T, tracer trace.Tracer) *mcp.ClientSession {
 	t.Helper()
 	// A fake sandbox: echoes the code, and exits 1 for code "fail".
 	fake := sandbox.RunnerFunc(func(_ context.Context, req sandbox.Request) (sandbox.Result, error) {
@@ -53,7 +62,7 @@ func connect(t *testing.T) *mcp.ClientSession {
 			t.Error(err)
 		}
 	})
-	srv := httptest.NewServer(Handler(NewServer(rl, "test", slog.New(slog.DiscardHandler)), slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(Handler(NewServer(rl, "test", slog.New(slog.DiscardHandler), tracer), slog.New(slog.DiscardHandler)))
 	t.Cleanup(srv.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -229,5 +238,24 @@ func TestRunCode(t *testing.T) {
 	call(t, cs, "get_task_events", TaskInput{TaskID: ok.TaskID}, &events)
 	if len(events.Events) != 4 { // created, call started, call finished, task completed
 		t.Errorf("events = %d, want 4", len(events.Events))
+	}
+}
+
+func TestMethodSpans(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	cs := connectTraced(t, provider.Tracer("test"))
+
+	call(t, cs, "get_task", map[string]any{"task_id": "task_nope"}, nil)
+	spans := map[string]sdktrace.ReadOnlySpan{}
+	for _, span := range recorder.Ended() {
+		spans[span.Name()] = span
+	}
+	got := spans["mcp tools/call get_task"]
+	if got == nil {
+		t.Fatalf("no span for the tool call; got %v", spans)
+	}
+	if got.Status().Code.String() != "Error" {
+		t.Errorf("a tool error must mark the span; status %s", got.Status().Code)
 	}
 }

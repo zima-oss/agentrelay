@@ -45,6 +45,11 @@ type TaskCreated struct { //nolint:revive // event names match the stored event 
 	RequestHash    string    `json:"request_hash"`
 	Calls          []Call    `json:"calls"`
 	At             time.Time `json:"at"`
+	// TraceParent is the W3C trace context of the request that created the
+	// task ("00-<trace id>-<span id>-01"), empty when tracing is off. A
+	// worker, maybe in another process and much later, continues that
+	// trace from it. Not part of RequestHash: it differs on every retry.
+	TraceParent string `json:"traceparent,omitempty"`
 }
 
 // ToolCallStarted means a runner began executing Calls[Index].

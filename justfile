@@ -28,6 +28,18 @@ run *args:
 test:
     go test -race -count=1 ./...
 
+jaeger_image := "jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e"
+
+# Start Jaeger (UI on :16686, OTLP/HTTP on :4318), in the background until `just jaeger-stop`.
+# Then: OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 just run
+jaeger:
+    docker run -d --rm --name agentrelay-jaeger -p 127.0.0.1:16686:16686 -p 127.0.0.1:4318:4318 {{jaeger_image}}
+    @echo "Jaeger UI: http://127.0.0.1:16686"
+
+# Stop the Jaeger container.
+jaeger-stop:
+    docker stop agentrelay-jaeger
+
 # Pull the pinned sandbox images (the docker adapter never pulls on its own).
 sandbox-pull:
     grep -oE '[a-z]+:[0-9.]+-alpine@sha256:[0-9a-f]{64}' internal/sandbox/docker/docker.go | xargs -n1 docker pull

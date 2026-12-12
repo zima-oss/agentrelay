@@ -7,6 +7,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Traces: OpenTelemetry SDK with one OTLP/HTTP exporter configured by the standard
+  `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME` variables (`internal/telemetry`); spans for
+  each HTTP request (`otelhttp`), MCP method, task submit, task run, tool call and sandbox run.
+  The trace context is stored in `TaskCreated` so the worker continues the submitter's trace.
+  `just jaeger` runs a pinned Jaeger 2.23.0.
+- `just cross`, part of `just check`: build and vet for windows, linux and darwin (amd64, arm64).
 - Async tasks: queue port `internal/queue` (contract suite `queuetest`) with the `inproc`
   adapter, workers in `internal/worker` (`AGENTRELAY_WORKERS`, retries, give-up), `relay.Wait`
   and `relay.ResumeOpen`: a restart finishes tasks a crash or shutdown left open.
@@ -31,6 +37,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The event log lock is portable: flock on unix, LockFileEx on Windows (the Windows build failed).
+- `TestParallelismIsBounded` no longer measures time.
 - `POST /v1/tasks` answers `202 Accepted` with the task pending; MCP `submit_task` returns at
   once. Graceful shutdown gives running tasks the grace period, then interrupts them.
 - Event store in port layout: `internal/eventstore` (interface, `Streams` added),

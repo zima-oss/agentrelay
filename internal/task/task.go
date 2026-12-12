@@ -68,6 +68,7 @@ type Task struct {
 	Status         Status      `json:"status"`
 	Calls          []CallState `json:"calls"`
 	FailReason     string      `json:"fail_reason,omitempty"`
+	TraceParent    string      `json:"traceparent,omitempty"`
 	CreatedAt      time.Time   `json:"created_at"`
 	UpdatedAt      time.Time   `json:"updated_at"`
 	// Version is the number of events applied. The next event gets Version+1.
@@ -177,6 +178,7 @@ func (t *Task) Apply(event Event) error {
 			ID:             created.TaskID,
 			IdempotencyKey: created.IdempotencyKey,
 			RequestHash:    created.RequestHash,
+			TraceParent:    created.TraceParent,
 			Status:         StatusPending,
 			Calls:          make([]CallState, len(created.Calls)),
 			CreatedAt:      created.At,

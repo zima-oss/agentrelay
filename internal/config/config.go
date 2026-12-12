@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,12 @@ type Config struct {
 	LogLevel slog.Level
 	// LogFormat is "json" (default, for machines) or "text" (for humans).
 	LogFormat string
+	// TraceEndpoint is the OTLP/HTTP traces URL; empty means tracing is off.
+	// From OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, or OTEL_EXPORTER_OTLP_ENDPOINT
+	// plus "/v1/traces" (the OpenTelemetry convention for the base URL).
+	TraceEndpoint string
+	// ServiceName names the service in traces (OTEL_SERVICE_NAME).
+	ServiceName string
 	// AllowedHosts are more host names clients use (AGENTRELAY_ALLOWED_HOSTS, comma-separated).
 	// See Hosts: a request naming any other host is refused.
 	AllowedHosts []string
@@ -49,6 +56,7 @@ func Default() Config {
 		ShutdownTimeout: 10 * time.Second,
 		LogLevel:        slog.LevelInfo,
 		LogFormat:       "json",
+		ServiceName:     "agentrelay",
 	}
 }
 
@@ -136,6 +144,22 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("AGENTRELAY_ALLOWED_HOSTS=%q: %w", value, err))
 		}
 		cfg.AllowedHosts = hosts
+	}
+
+	// The standard OpenTelemetry variables, read here like every other
+	// setting, so tests can pass them through getenv.
+	if endpoint, ok := lookup(getenv, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); ok {
+		cfg.TraceEndpoint = endpoint
+	} else if base, ok := lookup(getenv, "OTEL_EXPORTER_OTLP_ENDPOINT"); ok {
+		cfg.TraceEndpoint = strings.TrimSuffix(base, "/") + "/v1/traces"
+	}
+	if cfg.TraceEndpoint != "" {
+		if parsed, err := url.Parse(cfg.TraceEndpoint); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			errs = append(errs, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT: want an http(s) URL, got %q", cfg.TraceEndpoint))
+		}
+	}
+	if name, ok := lookup(getenv, "OTEL_SERVICE_NAME"); ok {
+		cfg.ServiceName = name
 	}
 
 	if err := errors.Join(errs...); err != nil {

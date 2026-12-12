@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"github.com/zima-oss/agentrelay/internal/config"
 	"github.com/zima-oss/agentrelay/internal/eventstore"
 	"github.com/zima-oss/agentrelay/internal/eventstore/file"
@@ -28,7 +30,9 @@ import (
 	"github.com/zima-oss/agentrelay/internal/mcpserver"
 	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/relay"
+	"github.com/zima-oss/agentrelay/internal/sandbox"
 	"github.com/zima-oss/agentrelay/internal/sandbox/docker"
+	"github.com/zima-oss/agentrelay/internal/telemetry"
 	"github.com/zima-oss/agentrelay/internal/tools"
 	"github.com/zima-oss/agentrelay/internal/worker"
 )
@@ -61,6 +65,18 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	}
 	log := newLogger(cfg, logOut)
 
+	// Tracing first, so its deferred Shutdown runs last and flushes the
+	// spans of everything below. No endpoint: a no-op provider.
+	tel, err := telemetry.New(ctx, cfg.TraceEndpoint, cfg.ServiceName, version)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), relayStopTimeout)
+		defer cancel()
+		runErr = errors.Join(runErr, tel.Shutdown(flushCtx))
+	}()
+
 	store, err := openStore(cfg, log)
 	if err != nil {
 		return err
@@ -75,7 +91,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	// run_code runs in throwaway docker containers (internal/sandbox/docker).
 	// Without docker the server still starts; run_code calls then fail with
 	// the reason, recorded in the task like any failed call.
-	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(docker.Runner{}))...)
+	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(sandbox.Traced(docker.Runner{}, tel.Tracer("agentrelay/sandbox"))))...)
 	if err != nil {
 		return err
 	}
@@ -84,7 +100,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	jobs := inproc.New()
 	defer func() { runErr = errors.Join(runErr, jobs.Close()) }()
 	rly, err := relay.New(relay.Options{
-		Store: store, Queue: jobs, Tools: reg,
+		Store: store, Queue: jobs, Tools: reg, Tracer: tel.Tracer("agentrelay/relay"),
 		MaxParallel: cfg.MaxParallel, TaskTimeout: cfg.TaskTimeout, Logger: log,
 	})
 	if err != nil {
@@ -123,7 +139,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 
 	mux := http.NewServeMux()
 	httpapi.Register(mux, rly, log)
-	mux.Handle("/mcp", mcpserver.Handler(mcpserver.NewServer(rly, version, log), log))
+	mux.Handle("/mcp", mcpserver.Handler(mcpserver.NewServer(rly, version, log, tel.Tracer("agentrelay/mcp")), log))
 
 	// Listen first, serve second: we know the real address (useful with
 	// port 0 in tests) and a "port in use" error comes back right here.
@@ -134,7 +150,11 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	srv := &http.Server{
 		// Guard first refuses unknown Host names (DNS rebinding) and cross-origin
 		// browser writes; Middleware outside it logs those refusals too.
-		Handler: httpapi.Middleware(log)(httpserver.Guard(cfg.Hosts(), mux)),
+		// otelhttp, outermost, starts a span per request and continues a
+		// client's trace from its traceparent header.
+		Handler: otelhttp.NewHandler(httpapi.Middleware(log)(httpserver.Guard(cfg.Hosts(), mux)), "http",
+			otelhttp.WithTracerProvider(tel.Provider), otelhttp.WithPropagators(telemetry.Propagator),
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " " + r.URL.Path })),
 		// Slowloris protection: a client must send headers within 5s.
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -148,7 +168,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
 	log.InfoContext(ctx, "agentrelay started", "addr", listener.Addr().String(), "version", version,
-		"data_file", cfg.DataFile, "max_parallel", cfg.MaxParallel, "workers", cfg.Workers, "resumed_tasks", resumed)
+		"data_file", cfg.DataFile, "max_parallel", cfg.MaxParallel, "workers", cfg.Workers, "resumed_tasks", resumed, "trace_endpoint", cfg.TraceEndpoint)
 	if ready != nil {
 		ready(listener.Addr())
 	}
