@@ -21,12 +21,16 @@ import (
 
 	"github.com/zima-oss/agentrelay/internal/config"
 	"github.com/zima-oss/agentrelay/internal/eventstore"
+	"github.com/zima-oss/agentrelay/internal/eventstore/file"
+	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
 	"github.com/zima-oss/agentrelay/internal/httpapi"
 	"github.com/zima-oss/agentrelay/internal/httpserver"
 	"github.com/zima-oss/agentrelay/internal/mcpserver"
+	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/relay"
 	"github.com/zima-oss/agentrelay/internal/sandbox/docker"
 	"github.com/zima-oss/agentrelay/internal/tools"
+	"github.com/zima-oss/agentrelay/internal/worker"
 )
 
 // relayStopTimeout bounds how long interrupted task runs get to record
@@ -75,13 +79,47 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	if err != nil {
 		return err
 	}
+	// The in-process queue loses its messages on exit; ResumeOpen below
+	// rebuilds them from the store, which does not.
+	jobs := inproc.New()
+	defer func() { runErr = errors.Join(runErr, jobs.Close()) }()
 	rly, err := relay.New(relay.Options{
-		Store: store, Tools: reg,
+		Store: store, Queue: jobs, Tools: reg,
 		MaxParallel: cfg.MaxParallel, TaskTimeout: cfg.TaskTimeout, Logger: log,
 	})
 	if err != nil {
 		return err
 	}
+
+	// Tasks a crash or shutdown left half way go back on the queue first,
+	// then the workers start. This is what makes a restart finish them.
+	resumed, err := rly.ResumeOpen(ctx)
+	if err != nil {
+		return fmt.Errorf("resume open tasks: %w", err)
+	}
+	// Workers get their own context: they stop claiming during shutdown,
+	// after the HTTP server, not the moment the signal arrives.
+	workCtx, stopClaiming := context.WithCancel(context.WithoutCancel(ctx))
+	workersDone := make(chan struct{})
+	go func() {
+		defer close(workersDone)
+		// Serve fails only on missing options, which are set right here.
+		_ = worker.Serve(workCtx, worker.Options{Queue: jobs, Runner: rly, Concurrency: cfg.Workers, Logger: log})
+	}()
+	// On any early return below (listen failed), stop the workers before
+	// the store closes. On the normal path this runs after the shutdown
+	// sequence and finds everything stopped already.
+	defer func() {
+		stopClaiming()
+		stopCtx, cancel := context.WithTimeout(context.Background(), relayStopTimeout)
+		defer cancel()
+		runErr = errors.Join(runErr, rly.Shutdown(stopCtx))
+		// Bounded: a tool that ignores its ctx must not hang the exit.
+		select {
+		case <-workersDone:
+		case <-stopCtx.Done():
+		}
+	}()
 
 	mux := http.NewServeMux()
 	httpapi.Register(mux, rly, log)
@@ -110,7 +148,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
 	log.InfoContext(ctx, "agentrelay started", "addr", listener.Addr().String(), "version", version,
-		"data_file", cfg.DataFile, "max_parallel", cfg.MaxParallel)
+		"data_file", cfg.DataFile, "max_parallel", cfg.MaxParallel, "workers", cfg.Workers, "resumed_tasks", resumed)
 	if ready != nil {
 		ready(listener.Addr())
 	}
@@ -122,19 +160,26 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 		log.InfoContext(ctx, "shutting down", "timeout", cfg.ShutdownTimeout.String())
 	}
 
-	// Graceful shutdown, in order:
-	// 1. srv.Shutdown: stop accepting connections, wait (up to
-	//    ShutdownTimeout) for in-flight requests. submit_task runs its task
-	//    inside the request, so this is also "let running tasks finish".
-	// 2. rly.Shutdown: interrupt whatever still runs after the grace period.
-	//    Interrupted calls stay open in the log and resume on next start.
-	// 3. store.Close (deferred above), when nobody writes any more.
+	// Graceful shutdown, in order, all within ShutdownTimeout:
+	// 1. srv.Shutdown: stop accepting connections, wait for in-flight
+	//    requests (run_code and get_task with wait_s can take a while).
+	// 2. Workers stop claiming; running tasks get the rest of the grace
+	//    period to finish.
+	// 3. rly.Shutdown: interrupt whatever still runs. Interrupted calls stay
+	//    open in the log; the next start queues them again (ResumeOpen).
+	// 4. Queue and store close (deferred above), when nobody writes any more.
 	// Fresh contexts: ctx is already cancelled, we need new deadlines.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	var errs []error
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		errs = append(errs, fmt.Errorf("http shutdown: %w", err))
+	}
+	stopClaiming()
+	select {
+	case <-workersDone:
+	case <-shutdownCtx.Done():
+		log.WarnContext(ctx, "grace period over; interrupting running tasks")
 	}
 	// Its own small budget: if step 1 used up the grace period,
 	// shutdownCtx is already expired and would not wait at all.
@@ -164,11 +209,11 @@ func newLogger(cfg config.Config, out io.Writer) *slog.Logger {
 func openStore(cfg config.Config, log *slog.Logger) (eventstore.Store, error) {
 	if cfg.DataFile == "" {
 		log.Warn("event store is in memory: tasks are lost on restart")
-		return eventstore.NewMemory(), nil
+		return memory.New(), nil
 	}
-	file, err := eventstore.OpenFile(cfg.DataFile, eventstore.FileOptions{Logger: log})
+	store, err := file.Open(cfg.DataFile, file.Options{Logger: log})
 	if err != nil {
 		return nil, err
 	}
-	return file, nil
+	return store, nil
 }

@@ -1,4 +1,6 @@
-package eventstore
+// Package file is the event store for local runs: one append-only JSON
+// Lines file. See Store.
+package file
 
 import (
 	"bufio"
@@ -11,30 +13,36 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"syscall"
+	"sync"
+	"time"
+
+	"github.com/zima-oss/agentrelay/internal/eventstore"
+	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
 )
 
-// File is a Store backed by one append-only JSON Lines file: one Record per
-// line, all streams interleaved. On Open it reads the whole file into a
-// Memory index; reads are served from memory, writes go to disk first.
+// Store is an eventstore.Store backed by one append-only JSON Lines file:
+// one Record per line, all streams interleaved. On Open it reads the whole
+// file into a memory.Index; reads are served from memory, writes go to disk
+// first.
 //
 // It is meant for local runs and demos: one process, one file. It survives
 // a restart (that is its whole point) and a crash in the middle of a write.
-type File struct {
-	// idx is the in-memory copy of the file. A named field, not an embedded
-	// *Memory: embedding would also promote Memory.Append, and a caller
-	// could write to memory only, skipping the disk. File uses idx's lock,
-	// so the disk write and the index update happen as one step.
-	idx  *Memory
-	f    *os.File
-	sync bool
-	size int64 // bytes of complete lines on disk
+type Store struct {
+	// mu guards everything below. One lock over both the disk write and the
+	// index update makes them one step: readers never see an event that is
+	// not on disk.
+	mu      sync.RWMutex
+	idx     *memory.Index // the in-memory copy of the file
+	closed  bool
+	logFile *os.File
+	sync    bool
+	size    int64 // bytes of complete lines on disk
 	// broken is set when a failed write could not be rolled back.
 	broken error
 }
 
-// FileOptions tune File.
-type FileOptions struct {
+// Options tune Store.
+type Options struct {
 	// NoSync skips fsync after each append. Faster, but the last events can be
 	// lost on a power cut (not on a process crash: the OS still has them).
 	NoSync bool
@@ -42,8 +50,8 @@ type FileOptions struct {
 	Logger *slog.Logger
 }
 
-// OpenFile opens (or creates) the log at path and replays it into memory.
-func OpenFile(path string, opts FileOptions) (*File, error) {
+// Open opens (or creates) the log at path and replays it into memory.
+func Open(path string, opts Options) (*Store, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -52,59 +60,71 @@ func OpenFile(path string, opts FileOptions) (*File, error) {
 	}
 	_, statErr := os.Stat(path)
 	isNew := errors.Is(statErr, os.ErrNotExist)
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: the path comes from the operator's config
+	logFile, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: the path comes from the operator's config
 	if err != nil {
 		return nil, fmt.Errorf("eventstore: open %s: %w", path, err)
 	}
-	// One process per file. flock is advisory and released by the kernel
-	// when the process dies, so a crash never leaves a stale lock.
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, errors.Join(fmt.Errorf("eventstore: %s is in use by another process: %w", path, err), file.Close())
+	// One process per file. The lock (lock_unix.go, lock_windows.go) is
+	// released by the OS when the process dies, so a crash never leaves a
+	// stale lock behind.
+	if err := lockFile(logFile); err != nil {
+		return nil, errors.Join(fmt.Errorf("eventstore: %s is in use by another process: %w", path, err), logFile.Close())
 	}
 	if isNew {
 		// A new file's name lives in the directory. fsync the directory,
-		// or a power cut can lose the file even after its data was synced.
+		// or a power cut can lose the logFile even after its data was synced.
 		if err := syncDir(filepath.Dir(path)); err != nil {
-			return nil, errors.Join(err, file.Close())
+			return nil, errors.Join(err, logFile.Close())
 		}
 	}
-	mem := NewMemory()
-	good, err := load(file, mem)
+	idx := memory.NewIndex()
+	good, err := load(logFile, idx)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("eventstore: read %s: %w", path, err), file.Close())
+		return nil, errors.Join(fmt.Errorf("eventstore: read %s: %w", path, err), logFile.Close())
 	}
 	// Anything after the last good line is a torn write from a crash:
 	// cut it off so the next append starts on a clean line.
-	info, err := file.Stat()
+	info, err := logFile.Stat()
 	if err != nil {
-		return nil, errors.Join(err, file.Close())
+		return nil, errors.Join(err, logFile.Close())
 	}
 	if info.Size() > good {
 		opts.Logger.Warn("eventstore: dropping torn tail", "path", path, "bytes", info.Size()-good)
-		if err := file.Truncate(good); err != nil {
-			return nil, errors.Join(fmt.Errorf("eventstore: truncate torn tail: %w", err), file.Close())
+		if err := logFile.Truncate(good); err != nil {
+			return nil, errors.Join(fmt.Errorf("eventstore: truncate torn tail: %w", err), logFile.Close())
 		}
 	}
-	if _, err := file.Seek(good, io.SeekStart); err != nil {
-		return nil, errors.Join(err, file.Close())
+	if _, err := logFile.Seek(good, io.SeekStart); err != nil {
+		return nil, errors.Join(err, logFile.Close())
 	}
-	return &File{idx: mem, f: file, sync: !opts.NoSync, size: good}, nil
+	return &Store{idx: idx, logFile: logFile, sync: !opts.NoSync, size: good}, nil
 }
 
-func syncDir(dir string) error {
-	dirFile, err := os.Open(dir) //nolint:gosec // G304: the path comes from the operator's config
-	if err != nil {
-		return fmt.Errorf("eventstore: open dir: %w", err)
+// Load implements eventstore.Store, from memory.
+func (s *Store) Load(ctx context.Context, stream string) ([]eventstore.Record, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.usableLocked(ctx); err != nil {
+		return nil, err
 	}
-	if err := dirFile.Sync(); err != nil {
-		return errors.Join(fmt.Errorf("eventstore: fsync dir: %w", err), dirFile.Close())
-	}
-	return dirFile.Close()
+	return s.idx.Load(stream), nil
 }
 
-// Load implements Store, from memory.
-func (s *File) Load(ctx context.Context, stream string) ([]Record, error) {
-	return s.idx.Load(ctx, stream)
+// Streams implements eventstore.Store, from memory.
+func (s *Store) Streams(ctx context.Context) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.usableLocked(ctx); err != nil {
+		return nil, err
+	}
+	return s.idx.Streams(), nil
+}
+
+func (s *Store) usableLocked(ctx context.Context) error {
+	if s.closed {
+		return eventstore.ErrClosed
+	}
+	return ctx.Err()
 }
 
 // load reads records into mem and returns the byte offset after the last
@@ -113,7 +133,7 @@ func (s *File) Load(ctx context.Context, stream string) ([]Record, error) {
 // Only the very last line may be broken (a crash mid-write leaves a partial
 // line without "\n"). A broken line in the middle means real corruption, and
 // guessing would be worse than stopping, so that is an error.
-func load(r io.Reader, mem *Memory) (int64, error) {
+func load(r io.Reader, idx *memory.Index) (int64, error) {
 	reader := bufio.NewReader(r)
 	var offset int64
 	for lineNo := 1; ; lineNo++ {
@@ -126,29 +146,32 @@ func load(r io.Reader, mem *Memory) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		var rec Record
+		var rec eventstore.Record
 		if err := json.Unmarshal(bytes.TrimSpace(line), &rec); err != nil {
 			return 0, fmt.Errorf("line %d: %w", lineNo, err)
 		}
-		want := int64(len(mem.streams[rec.Stream])) + 1
+		want := idx.Version(rec.Stream) + 1
 		if rec.Version != want {
 			return 0, fmt.Errorf("line %d: stream %s version %d, want %d", lineNo, rec.Stream, rec.Version, want)
 		}
-		mem.commitLocked(rec.Stream, []Record{rec}) // no other goroutine sees mem yet
+		idx.Commit(rec.Stream, []eventstore.Record{rec}) // no other goroutine sees idx yet
 		offset += int64(len(line))
 	}
 }
 
-// Append implements Store: check, write to disk, then update memory.
+// Append implements eventstore.Store: check, write to disk, then update memory.
 // Memory is updated only after the write succeeded, so readers never see an
 // event that is not on disk.
-func (s *File) Append(ctx context.Context, stream string, expected int64, events ...Event) (int64, error) {
-	s.idx.mu.Lock()
-	defer s.idx.mu.Unlock()
+func (s *Store) Append(ctx context.Context, stream string, expected int64, events ...eventstore.Event) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usableLocked(ctx); err != nil {
+		return 0, err
+	}
 	if s.broken != nil {
 		return 0, fmt.Errorf("eventstore: log unusable after failed rollback: %w", s.broken)
 	}
-	recs, err := s.idx.prepareLocked(ctx, stream, expected, events)
+	recs, err := s.idx.Prepare(stream, expected, events, time.Now())
 	if err != nil {
 		return 0, err
 	}
@@ -166,12 +189,12 @@ func (s *File) Append(ctx context.Context, stream string, expected int64, events
 	// So a multi-event batch is not strictly atomic on disk; the relay
 	// appends one event at a time, and the DynamoDB store will use a
 	// transaction for real batches.
-	if _, err := s.f.Write(buf.Bytes()); err != nil {
+	if _, err := s.logFile.Write(buf.Bytes()); err != nil {
 		s.rollbackLocked()
 		return 0, fmt.Errorf("eventstore: write: %w", err)
 	}
 	if s.sync {
-		if err := s.f.Sync(); err != nil {
+		if err := s.logFile.Sync(); err != nil {
 			// After a failed fsync the kernel may or may not have the data;
 			// we cut it and report failure. A caller told "failed" may then
 			// see the event survive anyway if the truncate itself is lost.
@@ -181,30 +204,30 @@ func (s *File) Append(ctx context.Context, stream string, expected int64, events
 		}
 	}
 	s.size += int64(buf.Len())
-	s.idx.commitLocked(stream, recs)
+	s.idx.Commit(stream, recs)
 	return recs[len(recs)-1].Version, nil
 }
 
 // rollbackLocked cuts a failed write off the file, so the next append does
 // not land after half a line. If even that fails, the store refuses further
 // writes: better to stop than to write a log we cannot read back.
-func (s *File) rollbackLocked() {
-	if err := s.f.Truncate(s.size); err != nil {
+func (s *Store) rollbackLocked() {
+	if err := s.logFile.Truncate(s.size); err != nil {
 		s.broken = err
 		return
 	}
-	if _, err := s.f.Seek(s.size, io.SeekStart); err != nil {
+	if _, err := s.logFile.Seek(s.size, io.SeekStart); err != nil {
 		s.broken = err
 	}
 }
 
-// Close implements Store. Closing the file also releases the flock.
-func (s *File) Close() error {
-	s.idx.mu.Lock()
-	defer s.idx.mu.Unlock()
-	if s.idx.closed {
+// Close implements eventstore.Store. Closing the file also releases the flock.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return nil
 	}
-	s.idx.closed = true
-	return s.f.Close()
+	s.closed = true
+	return s.logFile.Close()
 }

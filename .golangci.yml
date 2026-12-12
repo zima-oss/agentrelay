@@ -45,6 +45,10 @@ linters:
     rules:
       - path: _test\.go
         linters: [errcheck, gosec, varnamelen]
+      # Contract suites (eventstoretest, queuetest, sandboxtest) are test code
+      # in plain files, so other packages' tests can import them.
+      - path: /[a-z]+test/
+        linters: [errcheck, gosec, varnamelen]
 formatters:
   enable:
     - gofmt

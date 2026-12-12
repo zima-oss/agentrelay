@@ -40,12 +40,20 @@ test-docker: sandbox-pull
 test-json:
     go test -race -count=1 -json ./...
 
-# Formatting, module tidiness, vet and golangci-lint; no tests.
+# Formatting, module tidiness, vet, golangci-lint and the cross-builds; no tests.
 check:
     test -z "$(gofmt -l .)" || { gofmt -l .; echo 'FAILED: gofmt'; exit 1; }
     go mod tidy -diff || { echo 'FAILED: go mod tidy'; exit 1; }
     go vet -tags aws,docker ./...
     go run {{golangci}} run --build-tags aws,docker ./...
+    just cross
+
+# Build and vet for every supported OS and CPU: the demo runs on Windows, Linux and macOS.
+cross:
+    for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
+        GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./... || { echo "FAILED: build $target"; exit 1; }; \
+        GOOS=${target%/*} GOARCH=${target#*/} go vet ./... || { echo "FAILED: vet $target"; exit 1; }; \
+    done
 
 # Known vulnerabilities in called code, and gosec at high severity.
 security:

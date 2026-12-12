@@ -1,6 +1,10 @@
 // Package relay is the application service: it takes task requests, runs
 // their tool calls in parallel, and records every step in the event store.
 // HTTP and MCP are thin adapters over this package.
+//
+// A task runs in the background: Submit records TaskCreated
+// and puts the task id on a queue; a worker (internal/worker) claims it and
+// calls Run. Wait lets a caller block until a task is done.
 package relay
 
 import (
@@ -15,6 +19,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/zima-oss/agentrelay/internal/eventstore"
+	"github.com/zima-oss/agentrelay/internal/queue"
 	"github.com/zima-oss/agentrelay/internal/task"
 	"github.com/zima-oss/agentrelay/internal/tools"
 )
@@ -30,21 +35,29 @@ var (
 // context (see recorder), so they still happen after a tool timed out.
 const storeWriteTimeout = 5 * time.Second
 
-// Options configure a Relay. Store and Tools are required.
+// defaultPollInterval is how often Wait re-reads a task.
+const defaultPollInterval = 50 * time.Millisecond
+
+// Options configure a Relay. Store, Queue and Tools are required.
 type Options struct {
 	Store       eventstore.Store
+	Queue       queue.Queue
 	Tools       *tools.Registry
 	MaxParallel int           // tool calls of one task at once; default 4
 	TaskTimeout time.Duration // one run of one task; default 30s
 	Logger      *slog.Logger
 	Now         func() time.Time // injectable clock for tests
 	NewID       func() string    // id for tasks without an idempotency key
+	// PollInterval is how often Wait re-reads a task; default 50ms.
+	PollInterval time.Duration
 }
 
 // Relay runs tasks. It is safe for concurrent use.
 type Relay struct {
 	store       eventstore.Store
+	queue       queue.Queue
 	tools       *tools.Registry
+	poll        time.Duration
 	maxParallel int
 	taskTimeout time.Duration
 	log         *slog.Logger
@@ -66,11 +79,11 @@ type Relay struct {
 
 // New builds a Relay with defaults for unset options.
 func New(opts Options) (*Relay, error) {
-	if opts.Store == nil || opts.Tools == nil {
-		return nil, errors.New("relay: Store and Tools are required")
+	if opts.Store == nil || opts.Queue == nil || opts.Tools == nil {
+		return nil, errors.New("relay: Store, Queue and Tools are required")
 	}
 	rly := &Relay{
-		store: opts.Store, tools: opts.Tools,
+		store: opts.Store, queue: opts.Queue, tools: opts.Tools, poll: opts.PollInterval,
 		maxParallel: opts.MaxParallel, taskTimeout: opts.TaskTimeout,
 		log: opts.Logger, now: opts.Now, newID: opts.NewID,
 	}
@@ -82,6 +95,9 @@ func New(opts Options) (*Relay, error) {
 	}
 	if rly.log == nil {
 		rly.log = slog.New(slog.DiscardHandler)
+	}
+	if rly.poll <= 0 {
+		rly.poll = defaultPollInterval
 	}
 	if rly.now == nil {
 		rly.now = time.Now
@@ -105,11 +121,10 @@ type SubmitRequest struct {
 }
 
 // Submit creates a task (or finds the one created earlier with the same
-// idempotency key), runs it to the end, and returns its final state.
-// created is false when the task already existed.
-//
-// Submit runs the task inline. With a queue it would only record
-// TaskCreated and put a message on the queue; a worker would call Run.
+// idempotency key), puts it on the queue, and returns at once: the task is
+// pending, a worker runs it. created is false when the task already existed.
+// An existing task that is not finished is queued again, so a retried
+// Submit also restarts a task whose earlier message was lost.
 func (r *Relay) Submit(ctx context.Context, req SubmitRequest) (tsk *task.Task, created bool, err error) {
 	if r.base.Err() != nil {
 		return nil, false, ErrShuttingDown
@@ -148,10 +163,69 @@ func (r *Relay) Submit(ctx context.Context, req SubmitRequest) (tsk *task.Task, 
 		return nil, false, fmt.Errorf("create task: %w", err)
 	}
 
-	// Run also covers the replay case: if the earlier attempt crashed half
-	// way, this finishes the calls that have no result yet.
-	tsk, err = r.Run(ctx, id)
-	return tsk, created, err
+	tsk, err = r.Get(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	if !tsk.Status.Terminal() {
+		// The event is stored but the message is not sent yet. If Enqueue
+		// fails here, the task is open with nobody running it: a retried
+		// Submit or the next start (ResumeOpen) queues it again. Writing
+		// both in one transaction (an "outbox") would close that gap; the
+		// cheap repair is enough here.
+		if err := r.queue.Enqueue(ctx, id); err != nil {
+			return nil, false, fmt.Errorf("queue task %s: %w", id, err)
+		}
+	}
+	return tsk, created, nil
+}
+
+// Wait returns the task once it is finished, or its latest state when ctx
+// ends first (check Status.Terminal). It re-reads the store every
+// PollInterval: polling works across processes (a Lambda worker),
+// where an in-memory "done" signal would not.
+func (r *Relay) Wait(ctx context.Context, id string) (*task.Task, error) {
+	ticker := time.NewTicker(r.poll)
+	defer ticker.Stop()
+	for {
+		// Reads use a context without ctx's cancellation, so the last
+		// read after ctx ends still returns the latest state.
+		tsk, err := r.Get(context.WithoutCancel(ctx), id)
+		if err != nil || tsk.Status.Terminal() {
+			return tsk, err
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return tsk, nil
+		}
+	}
+}
+
+// ResumeOpen queues every task that is not finished: the ones a crash or a
+// shutdown left half way. Call it once at start-up, before the workers
+// start. It returns how many tasks it queued.
+func (r *Relay) ResumeOpen(ctx context.Context) (int, error) {
+	ids, err := r.store.Streams(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("list tasks: %w", err)
+	}
+	queued := 0
+	for _, id := range ids {
+		tsk, err := r.Get(ctx, id)
+		if err != nil {
+			return queued, err
+		}
+		if tsk.Status.Terminal() {
+			continue
+		}
+		if err := r.queue.Enqueue(ctx, id); err != nil {
+			return queued, fmt.Errorf("queue task %s: %w", id, err)
+		}
+		queued++
+		r.log.InfoContext(ctx, "task resumed", "task_id", id, "status", tsk.Status)
+	}
+	return queued, nil
 }
 
 // Get rebuilds a task from its events.

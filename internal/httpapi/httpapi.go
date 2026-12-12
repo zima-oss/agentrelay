@@ -61,9 +61,10 @@ func (a *api) submit(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	// 202: accepted, not done; a worker runs it. Poll the Location.
 	status := http.StatusOK // an earlier request with this key made it
 	if created {
-		status = http.StatusCreated
+		status = http.StatusAccepted
 	}
 	w.Header().Set("Location", "/v1/tasks/"+tsk.ID)
 	writeJSON(w, status, tsk)

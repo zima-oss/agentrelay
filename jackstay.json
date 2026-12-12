@@ -75,7 +75,7 @@
           "just",
           "check"
         ],
-        "when": "with x-go: gofmt, go mod tidy, go vet, golangci-lint; no test"
+        "when": "with x-go: gofmt, go mod tidy, go vet, golangci-lint, builds for windows, linux and darwin (amd64, arm64); no test"
       },
       "x-go": {
         "ci": [

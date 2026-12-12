@@ -3,8 +3,8 @@
 // connects over Streamable HTTP and gets these tools:
 //
 //	list_relay_tools  what a task can run
-//	submit_task       create a task of N tool calls; they run in parallel
-//	get_task          task state, rebuilt from its events
+//	submit_task       create a task of N tool calls; returns at once, a worker runs them
+//	get_task          task state, rebuilt from its events; can wait for the end
 //	get_task_events   the raw event history
 //	run_code          run one snippet in the sandbox, as a one-call task
 //	                  (only when the relay has the run_code tool)
@@ -34,6 +34,8 @@ import (
 const instructions = `agentrelay runs batches of tool calls as durable tasks.
 Call list_relay_tools to see what a task can run, then submit_task with all
 independent calls at once: they run in parallel and every step is recorded.
+submit_task returns at once with a pending task; get_task with wait_s waits
+for it to finish. run_code runs one snippet and waits for its output.
 Pass an idempotency_key when you may retry: the same key returns the same
 task instead of running the calls again.`
 
@@ -56,15 +58,16 @@ func NewServer(rel *relay.Relay, version string, log *slog.Logger) *mcp.Server {
 	}, hdl.listTools)
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "submit_task",
-		Description: "Create a task from a list of tool calls and run it. Calls run in parallel " +
-			"(bounded); the result lists each call's output or error. A failing call does not stop the others.",
+		Description: "Create a task from a list of tool calls. It returns at once with the task pending; " +
+			"a worker runs the calls in parallel (bounded). Use get_task with wait_s for the outputs. " +
+			"A failing call does not stop the others.",
 		Annotations:  &mcp.ToolAnnotations{IdempotentHint: true},
 		InputSchema:  schemaFor[SubmitInput](objectSchema),
 		OutputSchema: schemaFor[TaskView](anySchema),
 	}, hdl.submit)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:         "get_task",
-		Description:  "Get a task's current state, rebuilt from its event history.",
+		Description:  "Get a task's state, rebuilt from its event history. With wait_s, wait up to that many seconds for the task to finish first.",
 		Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 		OutputSchema: schemaFor[TaskView](anySchema),
 	}, hdl.get)
@@ -182,9 +185,19 @@ type SubmitInput struct {
 	Calls          []CallInput `json:"calls" jsonschema:"tool calls to run in parallel, 1 to 32"`
 }
 
-// TaskInput is the input of get_task and get_task_events.
+// TaskInput is the input of get_task_events.
 type TaskInput struct {
 	TaskID string `json:"task_id" jsonschema:"task id returned by submit_task"`
+}
+
+// maxWait caps get_task's wait_s: long enough for most tasks, short enough
+// for MCP clients' request timeouts.
+const maxWait = 25 * time.Second
+
+// GetTaskInput is the input of get_task.
+type GetTaskInput struct {
+	TaskID string `json:"task_id" jsonschema:"task id returned by submit_task"`
+	WaitS  int    `json:"wait_s,omitempty" jsonschema:"wait up to this many seconds (0 to 25) for the task to finish; 0 returns at once"`
 }
 
 // CallView is the MCP shape of task.CallState.
@@ -284,6 +297,14 @@ func (h *handlers) runCode(ctx context.Context, _ *mcp.CallToolRequest, input Ru
 	if err != nil {
 		return nil, RunCodeOutput{}, h.clientError(ctx, err)
 	}
+	// The sandbox bounds the run (sandbox.MaxTimeout); waiting a little
+	// longer covers the queue and the container start. If the task is still
+	// open after that, the answer says so and get_task can pick it up.
+	waitCtx, cancel := context.WithTimeout(ctx, sandbox.MaxTimeout+10*time.Second)
+	defer cancel()
+	if tsk, err = h.relay.Wait(waitCtx, tsk.ID); err != nil {
+		return nil, RunCodeOutput{}, h.clientError(ctx, err)
+	}
 	out := RunCodeOutput{TaskID: tsk.ID, Status: string(tsk.Status), Created: created, Error: tsk.FailReason}
 	call := tsk.Calls[0]
 	if call.Error != "" {
@@ -297,8 +318,14 @@ func (h *handlers) runCode(ctx context.Context, _ *mcp.CallToolRequest, input Ru
 	return nil, out, nil
 }
 
-func (h *handlers) get(ctx context.Context, _ *mcp.CallToolRequest, input TaskInput) (*mcp.CallToolResult, TaskView, error) {
-	tsk, err := h.relay.Get(ctx, input.TaskID)
+func (h *handlers) get(ctx context.Context, _ *mcp.CallToolRequest, input GetTaskInput) (*mcp.CallToolResult, TaskView, error) {
+	wait := time.Duration(input.WaitS) * time.Second
+	if wait < 0 || wait > maxWait {
+		return nil, TaskView{}, fmt.Errorf("%w: wait_s must be 0..%d", task.ErrInvalidRequest, int(maxWait.Seconds()))
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	tsk, err := h.relay.Wait(waitCtx, input.TaskID)
 	if err != nil {
 		return nil, TaskView{}, h.clientError(ctx, err)
 	}

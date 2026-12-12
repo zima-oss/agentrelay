@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -93,12 +94,13 @@ func TestTaskSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var created taskJSON
-	json.NewDecoder(resp.Body).Decode(&created)
+	var accepted taskJSON
+	json.NewDecoder(resp.Body).Decode(&accepted)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated || created.Status != "completed" {
-		t.Fatalf("POST = %d %+v", resp.StatusCode, created)
+	if resp.StatusCode != http.StatusAccepted || accepted.Status != "pending" {
+		t.Fatalf("POST = %d %+v", resp.StatusCode, accepted)
 	}
+	created := waitForStatus(t, base+"/v1/tasks/"+accepted.ID, "completed")
 	if err := stop(); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
@@ -111,57 +113,123 @@ func TestTaskSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestGracefulShutdownWaitsForRequest(t *testing.T) {
-	env := map[string]string{"AGENTRELAY_ADDR": "127.0.0.1:0", "AGENTRELAY_DATA_FILE": "memory"}
-	base, stop := start(t, env)
-
-	// The task runs inside the request, so once the task exists the request is
-	// in the handler. An idempotency key makes its id known in advance.
-	const key = "graceful-shutdown"
-	result := make(chan int, 1)
-	go func() {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/v1/tasks",
-			strings.NewReader(`{"calls":[{"tool":"sleep","args":{"ms":300}}]}`))
-		if err != nil {
-			result <- -1
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", key)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			result <- -1
-			return
-		}
-		resp.Body.Close()
-		result <- resp.StatusCode
-	}()
-	waitForTask(t, base+"/v1/tasks/"+task.IDForKey(key))
-
-	if err := stop(); err != nil {
-		t.Fatalf("shutdown: %v", err)
+// post submits a task with an idempotency key and returns its URL.
+func post(t *testing.T, base, key, body string) string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/v1/tasks", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code := <-result; code != http.StatusCreated {
-		t.Errorf("in-flight request got %d, want 201: shutdown cut it off", code)
+	req.Header.Set("Idempotency-Key", key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST = %d", resp.StatusCode)
+	}
+	return base + "/v1/tasks/" + task.IDForKey(key)
 }
 
-// waitForTask polls until the task exists. It waits on a condition, not on a
-// guessed duration, so a slow machine only makes it slower, never wrong.
-func waitForTask(t *testing.T, url string) {
+// waitForStatus polls until the task has the given status. It waits on a
+// condition, not on a guessed duration, so a slow machine only makes it
+// slower, never wrong.
+func waitForStatus(t *testing.T, url, status string) taskJSON {
 	t.Helper()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(10 * time.Second)
 	for {
-		if code, _ := getTask(t, url); code == http.StatusOK {
-			return
+		if code, got := getTask(t, url); code == http.StatusOK && got.Status == status {
+			return got
 		}
 		select {
 		case <-ticker.C:
 		case <-deadline:
-			t.Fatal("the task never appeared: the request did not reach the handler")
+			_, got := getTask(t, url)
+			t.Fatalf("task never reached %s; last %+v", status, got)
 		}
+	}
+}
+
+// attempts reads how many times each call of a task was started.
+func attempts(t *testing.T, url string) []int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var tk struct{ Calls []struct{ Attempts int } }
+	if err := json.NewDecoder(resp.Body).Decode(&tk); err != nil {
+		t.Fatal(err)
+	}
+	out := make([]int, len(tk.Calls))
+	for i, c := range tk.Calls {
+		out[i] = c.Attempts
+	}
+	return out
+}
+
+// TestGracefulShutdownLetsRunningTaskFinish: a task that is running when
+// SIGTERM arrives gets the grace period and finishes before the exit.
+func TestGracefulShutdownLetsRunningTaskFinish(t *testing.T) {
+	env := map[string]string{
+		"AGENTRELAY_ADDR":      "127.0.0.1:0",
+		"AGENTRELAY_DATA_FILE": filepath.Join(t.TempDir(), "events.jsonl"),
+	}
+	base, stop := start(t, env)
+	url := post(t, base, "graceful", `{"calls":[{"tool":"sleep","args":{"ms":300}}]}`)
+	waitForStatus(t, url, "running")
+	// A 1ms grace may also run out on an open HTTP connection; that
+	// "deadline exceeded" is the interruption this test asks for.
+	if err := stop(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	base, stop = start(t, env)
+	defer stop()
+	url = base + "/v1/tasks/" + task.IDForKey("graceful")
+	if _, got := getTask(t, url); got.Status != "completed" {
+		t.Fatalf("after restart: %+v; want completed before the first exit", got)
+	}
+	if got := attempts(t, url); len(got) != 1 || got[0] != 1 {
+		t.Errorf("attempts = %v, want [1]: the call ran once", got)
+	}
+}
+
+// TestRestartFinishesInterruptedTask checks resume at start: a task
+// cut off by a shutdown is finished by the next start without a new submit.
+func TestRestartFinishesInterruptedTask(t *testing.T) {
+	env := map[string]string{
+		"AGENTRELAY_ADDR":             "127.0.0.1:0",
+		"AGENTRELAY_DATA_FILE":        filepath.Join(t.TempDir(), "events.jsonl"),
+		"AGENTRELAY_SHUTDOWN_TIMEOUT": "1ms", // no grace: running tasks are interrupted
+	}
+	base, stop := start(t, env)
+	url := post(t, base, "interrupted", `{"calls":[{"tool":"sleep","args":{"ms":10000}}]}`)
+	waitForStatus(t, url, "running")
+	// A 1ms grace may also run out on an open HTTP connection; that
+	// "deadline exceeded" is the interruption this test asks for.
+	if err := stop(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown: %v", err)
+	}
+
+	// Nothing submits again. The resumed run would sleep 10 s, so this
+	// start has a short task timeout: the task ends "failed: timed out",
+	// which proves it was picked up and run to an end by the new process.
+	env["AGENTRELAY_TASK_TIMEOUT"] = "200ms"
+	base, stop = start(t, env)
+	defer stop()
+	url = base + "/v1/tasks/" + task.IDForKey("interrupted")
+	waitForStatus(t, url, "failed") // resumed, then cut by the 200ms timeout
+	if a := attempts(t, url); len(a) != 1 || a[0] != 2 {
+		t.Errorf("attempts = %v, want [2]: interrupted once, resumed once", a)
 	}
 }
 
@@ -183,8 +251,6 @@ func TestGuardRefusesRebindingAndCrossSite(t *testing.T) {
 	env := map[string]string{"AGENTRELAY_ADDR": "127.0.0.1:0", "AGENTRELAY_DATA_FILE": "memory"}
 	base, stop := start(t, env)
 	defer func() {
-		// Shutdown waits for open connections; drop the client's idle ones first.
-		http.DefaultClient.CloseIdleConnections()
 		if err := stop(); err != nil {
 			t.Errorf("shutdown: %v", err)
 		}

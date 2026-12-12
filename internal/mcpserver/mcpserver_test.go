@@ -12,10 +12,12 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/zima-oss/agentrelay/internal/eventstore"
+	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
+	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/relay"
 	"github.com/zima-oss/agentrelay/internal/sandbox"
 	"github.com/zima-oss/agentrelay/internal/tools"
+	"github.com/zima-oss/agentrelay/internal/worker"
 )
 
 // connect starts the MCP handler on a real HTTP server and connects the
@@ -36,10 +38,21 @@ func connect(t *testing.T) *mcp.ClientSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl, err := relay.New(relay.Options{Store: eventstore.NewMemory(), Tools: reg})
+	jobs := inproc.New()
+	rl, err := relay.New(relay.Options{Store: memory.New(), Queue: jobs, Tools: reg, PollInterval: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A worker, as in the real server: submit_task only queues the task.
+	workCtx, stopWork := context.WithCancel(context.Background())
+	workDone := make(chan error, 1)
+	go func() { workDone <- worker.Serve(workCtx, worker.Options{Queue: jobs, Runner: rl}) }()
+	t.Cleanup(func() {
+		stopWork()
+		if err := <-workDone; err != nil {
+			t.Error(err)
+		}
+	})
 	srv := httptest.NewServer(Handler(NewServer(rl, "test", slog.New(slog.DiscardHandler)), slog.New(slog.DiscardHandler)))
 	t.Cleanup(srv.Close)
 
@@ -110,11 +123,15 @@ func TestSubmitGetEvents(t *testing.T) {
 	if res := call(t, cs, "submit_task", args, &submitted); res.IsError {
 		t.Fatalf("submit_task error: %+v", res.Content)
 	}
-	if !submitted.Created || submitted.Status != "failed" || len(submitted.Calls) != 3 {
-		t.Fatalf("submitted = %+v", submitted)
+	if !submitted.Created || submitted.Status != "pending" || len(submitted.Calls) != 3 {
+		t.Fatalf("submitted = %+v; want created and pending", submitted)
 	}
-	if submitted.Calls[2].Error != "nope" || submitted.Calls[0].Status != "succeeded" {
-		t.Errorf("calls = %+v", submitted.Calls)
+
+	// get_task with wait_s waits for the worker to finish the task.
+	var done TaskView
+	call(t, cs, "get_task", map[string]any{"task_id": submitted.TaskID, "wait_s": 10}, &done)
+	if done.Status != "failed" || done.Calls[2].Error != "nope" || done.Calls[0].Status != "succeeded" {
+		t.Fatalf("after wait = %+v", done)
 	}
 
 	// Retrying with the same key gives the same task, created=false.
@@ -126,13 +143,13 @@ func TestSubmitGetEvents(t *testing.T) {
 
 	var got TaskView
 	call(t, cs, "get_task", map[string]any{"task_id": submitted.TaskID}, &got)
-	if got.Version != submitted.Version || got.Status != "failed" {
+	if got.Version != done.Version || got.Status != "failed" {
 		t.Errorf("get_task = %+v", got)
 	}
 
 	var evs EventsOutput
 	call(t, cs, "get_task_events", map[string]any{"task_id": submitted.TaskID}, &evs)
-	if len(evs.Events) != int(submitted.Version) || evs.Events[0].Type != "TaskCreated" {
+	if len(evs.Events) != int(done.Version) || evs.Events[0].Type != "TaskCreated" {
 		t.Errorf("events = %d, first %v", len(evs.Events), evs.Events)
 	}
 }
@@ -160,6 +177,7 @@ func TestToolErrorsAreResultsNotProtocolErrors(t *testing.T) {
 	}{
 		{"unknown relay tool", "submit_task", map[string]any{"calls": []map[string]any{{"tool": "rm_rf"}}}, "unknown tool"},
 		{"missing task", "get_task", map[string]any{"task_id": "task_nope"}, "not found"},
+		{"wait too long", "get_task", map[string]any{"task_id": "task_nope", "wait_s": 26}, "wait_s"},
 		{"schema violation", "submit_task", map[string]any{"calls": "not a list"}, "calls"},
 	}
 	for _, tt := range tests {

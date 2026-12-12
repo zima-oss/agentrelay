@@ -33,6 +33,7 @@ func TestLoad(t *testing.T) {
 				"AGENTRELAY_ADDR":             ":9000",
 				"AGENTRELAY_DATA_FILE":        "/tmp/x.jsonl",
 				"AGENTRELAY_MAX_PARALLEL":     "8",
+				"AGENTRELAY_WORKERS":          "2",
 				"AGENTRELAY_TASK_TIMEOUT":     "1m",
 				"AGENTRELAY_SHUTDOWN_TIMEOUT": "2s",
 				"AGENTRELAY_LOG_LEVEL":        "debug",
@@ -43,6 +44,7 @@ func TestLoad(t *testing.T) {
 				c.Addr = ":9000"
 				c.DataFile = "/tmp/x.jsonl"
 				c.MaxParallel = 8
+				c.Workers = 2
 				c.TaskTimeout = time.Minute
 				c.ShutdownTimeout = 2 * time.Second
 				c.LogLevel = slog.LevelDebug
@@ -64,6 +66,7 @@ func TestLoad(t *testing.T) {
 			name: "all bad values are reported together",
 			env: map[string]string{
 				"AGENTRELAY_MAX_PARALLEL":     "zero",
+				"AGENTRELAY_WORKERS":          "0",
 				"AGENTRELAY_TASK_TIMEOUT":     "-1s",
 				"AGENTRELAY_SHUTDOWN_TIMEOUT": "soon",
 				"AGENTRELAY_LOG_LEVEL":        "loud",
@@ -71,7 +74,7 @@ func TestLoad(t *testing.T) {
 				"AGENTRELAY_ALLOWED_HOSTS":    "api.example.com:443",
 			},
 			wantErr: []string{
-				"AGENTRELAY_MAX_PARALLEL", "AGENTRELAY_TASK_TIMEOUT",
+				"AGENTRELAY_MAX_PARALLEL", "AGENTRELAY_WORKERS", "AGENTRELAY_TASK_TIMEOUT",
 				"AGENTRELAY_SHUTDOWN_TIMEOUT", "AGENTRELAY_LOG_LEVEL", "AGENTRELAY_LOG_FORMAT",
 				"AGENTRELAY_ALLOWED_HOSTS",
 			},

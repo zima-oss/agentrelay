@@ -13,6 +13,10 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/zima-oss/agentrelay/internal/eventstore"
+	"github.com/zima-oss/agentrelay/internal/eventstore/file"
+	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
+	"github.com/zima-oss/agentrelay/internal/queue"
+	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/task"
 	"github.com/zima-oss/agentrelay/internal/tools"
 )
@@ -21,10 +25,12 @@ import (
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
 // probe is a test tool that counts calls and the peak number of calls
-// running at the same time.
+// running at the same time. With hold set, each call reports on started
+// and then waits for a value on hold: the test decides when calls end.
 type probe struct {
 	calls, running, peak atomic.Int64
 	delay                time.Duration
+	started, hold        chan struct{}
 }
 
 func (p *probe) tool() tools.Tool {
@@ -38,8 +44,18 @@ func (p *probe) tool() tools.Tool {
 				break
 			}
 		}
+		var done <-chan struct{}
+		if p.hold != nil {
+			p.started <- struct{}{}
+			done = p.hold
+		} else {
+			timer := make(chan struct{})
+			stop := time.AfterFunc(p.delay, func() { close(timer) })
+			defer stop.Stop()
+			done = timer
+		}
 		select {
-		case <-time.After(p.delay):
+		case <-done:
 			return json.RawMessage(`{"ok":true}`), nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -54,11 +70,26 @@ func newRelay(t *testing.T, store eventstore.Store, o Options, extra ...tools.To
 		t.Fatal(err)
 	}
 	o.Store, o.Tools = store, reg
+	if o.Queue == nil {
+		o.Queue = inproc.New()
+	}
 	r, err := New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// submitAndRun is Submit followed by what a worker does: Run. These tests
+// check the run itself, so they call it directly instead of starting a
+// worker; internal/worker and cmd/agentrelay test the two together.
+func submitAndRun(ctx context.Context, r *Relay, req SubmitRequest) (*task.Task, bool, error) {
+	tsk, created, err := r.Submit(ctx, req)
+	if err != nil {
+		return nil, false, err
+	}
+	tsk, err = r.Run(ctx, tsk.ID)
+	return tsk, created, err
 }
 
 func calls(spec ...string) []task.Call {
@@ -70,8 +101,8 @@ func calls(spec ...string) []task.Call {
 }
 
 func TestSubmitRunsAllCalls(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{})
-	got, created, err := r.Submit(context.Background(), SubmitRequest{Calls: calls(
+	r := newRelay(t, memory.New(), Options{})
+	got, created, err := submitAndRun(context.Background(), r, SubmitRequest{Calls: calls(
 		"sha256", `{"text":"abc"}`,
 		"text_stats", `{"text":"a b"}`,
 		"sleep", `{"ms":1}`,
@@ -92,8 +123,8 @@ func TestSubmitRunsAllCalls(t *testing.T) {
 }
 
 func TestFailedCallFailsTaskButOthersFinish(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{})
-	got, _, err := r.Submit(context.Background(), SubmitRequest{Calls: calls(
+	r := newRelay(t, memory.New(), Options{})
+	got, _, err := submitAndRun(context.Background(), r, SubmitRequest{Calls: calls(
 		"fail", `{"message":"bad input"}`,
 		"sha256", `{"text":"x"}`,
 	)})
@@ -108,41 +139,58 @@ func TestFailedCallFailsTaskButOthersFinish(t *testing.T) {
 	}
 }
 
+// TestParallelismIsBounded checks the limit without measuring time: every
+// call blocks until the test lets it go, and the test lets one go only after
+// another has started. With a working limit of 2, exactly 2 are ever in
+// flight; with a broken one, the extra calls start while the first two are
+// still held, and the peak shows it.
 func TestParallelismIsBounded(t *testing.T) {
-	p := &probe{delay: 30 * time.Millisecond}
-	r := newRelay(t, eventstore.NewMemory(), Options{MaxParallel: 2}, p.tool())
-	start := time.Now()
-	got, _, err := r.Submit(context.Background(), SubmitRequest{Calls: calls(
-		"probe", `{}`, "probe", `{}`, "probe", `{}`, "probe", `{}`, "probe", `{}`, "probe", `{}`,
-	)})
-	if err != nil {
-		t.Fatal(err)
+	const limit, total = 2, 6
+	p := &probe{started: make(chan struct{}), hold: make(chan struct{})}
+	r := newRelay(t, memory.New(), Options{MaxParallel: limit}, p.tool())
+
+	result := make(chan *task.Task, 1)
+	go func() {
+		got, _, err := submitAndRun(context.Background(), r, SubmitRequest{Calls: calls(
+			"probe", `{}`, "probe", `{}`, "probe", `{}`, "probe", `{}`, "probe", `{}`, "probe", `{}`,
+		)})
+		if err != nil {
+			t.Error(err)
+		}
+		result <- got
+	}()
+
+	for range limit { // the first two start; both stay held
+		<-p.started
 	}
-	if got.Status != task.StatusCompleted {
-		t.Fatalf("status = %s", got.Status)
+	for range total - limit { // free one, the next one starts in its place
+		p.hold <- struct{}{}
+		<-p.started
 	}
-	if peak := p.peak.Load(); peak != 2 {
-		t.Errorf("peak concurrency = %d, want 2", peak)
+	for range limit { // free the last two
+		p.hold <- struct{}{}
 	}
-	// 6 calls, 2 at a time, 30ms each: about 90ms. Sequential would be 180ms.
-	if d := time.Since(start); d > 170*time.Millisecond {
-		t.Errorf("took %s; calls did not run in parallel", d)
+	if got := <-result; got == nil || got.Status != task.StatusCompleted {
+		t.Fatalf("task = %+v", got)
+	}
+	if peak := p.peak.Load(); peak != limit {
+		t.Errorf("peak concurrency = %d, want %d", peak, limit)
 	}
 }
 
 func TestIdempotentSubmit(t *testing.T) {
 	p := &probe{}
-	r := newRelay(t, eventstore.NewMemory(), Options{}, p.tool())
+	r := newRelay(t, memory.New(), Options{}, p.tool())
 	ctx := context.Background()
 	req := SubmitRequest{IdempotencyKey: "order-42", Calls: calls("probe", `{}`, "sha256", `{"text":"a"}`)}
 
-	first, created, err := r.Submit(ctx, req)
+	first, created, err := submitAndRun(ctx, r, req)
 	if err != nil || !created {
 		t.Fatalf("first submit: created=%v err=%v", created, err)
 	}
 	// Same request, JSON formatted differently: still the same request.
 	req.Calls[1].Args = json.RawMessage(`{ "text" : "a" }`)
-	second, created, err := r.Submit(ctx, req)
+	second, created, err := submitAndRun(ctx, r, req)
 	if err != nil || created {
 		t.Fatalf("second submit: created=%v err=%v", created, err)
 	}
@@ -153,7 +201,7 @@ func TestIdempotentSubmit(t *testing.T) {
 		t.Errorf("probe ran %d times, want 1", n)
 	}
 
-	_, _, err = r.Submit(ctx, SubmitRequest{IdempotencyKey: "order-42", Calls: calls("sha256", `{"text":"b"}`)})
+	_, _, err = submitAndRun(ctx, r, SubmitRequest{IdempotencyKey: "order-42", Calls: calls("sha256", `{"text":"b"}`)})
 	if !errors.Is(err, ErrIdempotencyMismatch) {
 		t.Errorf("different body, same key: err = %v", err)
 	}
@@ -161,7 +209,7 @@ func TestIdempotentSubmit(t *testing.T) {
 
 func TestConcurrentDuplicateSubmitsRunOnce(t *testing.T) {
 	p := &probe{delay: 20 * time.Millisecond}
-	r := newRelay(t, eventstore.NewMemory(), Options{}, p.tool())
+	r := newRelay(t, memory.New(), Options{}, p.tool())
 	req := SubmitRequest{IdempotencyKey: "same", Calls: calls("probe", `{}`)}
 
 	const n = 10
@@ -170,7 +218,7 @@ func TestConcurrentDuplicateSubmitsRunOnce(t *testing.T) {
 	createdCount := atomic.Int64{}
 	for i := range n {
 		wg.Go(func() {
-			got, created, err := r.Submit(context.Background(), req)
+			got, created, err := submitAndRun(context.Background(), r, req)
 			if err != nil {
 				t.Error(err)
 				return
@@ -199,14 +247,14 @@ func TestConcurrentDuplicateSubmitsRunOnce(t *testing.T) {
 }
 
 func TestSubmitValidation(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{})
+	r := newRelay(t, memory.New(), Options{})
 	for name, req := range map[string]SubmitRequest{
 		"unknown tool": {Calls: calls("rm_rf", `{}`)},
 		"no calls":     {},
 		"bad args":     {Calls: calls("sha256", `"text"`)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := r.Submit(context.Background(), req); !errors.Is(err, task.ErrInvalidRequest) {
+			if _, _, err := submitAndRun(context.Background(), r, req); !errors.Is(err, task.ErrInvalidRequest) {
 				t.Errorf("err = %v, want ErrInvalidRequest", err)
 			}
 		})
@@ -214,11 +262,11 @@ func TestSubmitValidation(t *testing.T) {
 }
 
 func TestCallerCancelDoesNotAbortTask(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{})
+	r := newRelay(t, memory.New(), Options{})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	// The caller gives up after 10ms; the task needs 50ms and must still finish.
-	got, _, err := r.Submit(ctx, SubmitRequest{Calls: calls("sleep", `{"ms":50}`)})
+	got, _, err := submitAndRun(ctx, r, SubmitRequest{Calls: calls("sleep", `{"ms":50}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,8 +276,8 @@ func TestCallerCancelDoesNotAbortTask(t *testing.T) {
 }
 
 func TestTaskTimeout(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{TaskTimeout: 30 * time.Millisecond, MaxParallel: 1})
-	got, _, err := r.Submit(context.Background(), SubmitRequest{Calls: calls(
+	r := newRelay(t, memory.New(), Options{TaskTimeout: 30 * time.Millisecond, MaxParallel: 1})
+	got, _, err := submitAndRun(context.Background(), r, SubmitRequest{Calls: calls(
 		"sleep", `{"ms":5000}`, // interrupted by the deadline
 		"sleep", `{"ms":1}`, // never starts: limit 1, deadline passes first
 	)})
@@ -248,11 +296,11 @@ func TestStatusSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "events.jsonl")
 
-	store, err := eventstore.OpenFile(path, eventstore.FileOptions{})
+	store, err := file.Open(path, file.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, _, err := newRelay(t, store, Options{}).Submit(ctx, SubmitRequest{
+	before, _, err := submitAndRun(ctx, newRelay(t, store, Options{}), SubmitRequest{
 		IdempotencyKey: "k", Calls: calls("sha256", `{"text":"abc"}`, "fail", `{}`),
 	})
 	if err != nil {
@@ -260,7 +308,7 @@ func TestStatusSurvivesRestart(t *testing.T) {
 	}
 	store.Close() // "restart"
 
-	store2, err := eventstore.OpenFile(path, eventstore.FileOptions{})
+	store2, err := file.Open(path, file.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +325,7 @@ func TestStatusSurvivesRestart(t *testing.T) {
 
 func TestRunResumesAfterCrash(t *testing.T) {
 	ctx := context.Background()
-	store := eventstore.NewMemory()
+	store := memory.New()
 	r := newRelay(t, store, Options{})
 
 	// Write the history a crashed process would leave: created, call 0
@@ -320,11 +368,11 @@ func (f *flakyStore) Append(ctx context.Context, s string, v int64, ev ...events
 
 func TestStoreFailureLeavesTaskResumable(t *testing.T) {
 	ctx := context.Background()
-	mem := eventstore.NewMemory()
+	mem := memory.New()
 	flaky := &flakyStore{Store: mem}
 	flaky.okAppends.Store(2) // TaskCreated and one ToolCallStarted succeed
 
-	_, _, err := newRelay(t, flaky, Options{MaxParallel: 1}).Submit(ctx, SubmitRequest{
+	_, _, err := submitAndRun(ctx, newRelay(t, flaky, Options{MaxParallel: 1}), SubmitRequest{
 		IdempotencyKey: "k", Calls: calls("sha256", `{"text":"a"}`, "sha256", `{"text":"b"}`),
 	})
 	if err == nil {
@@ -341,7 +389,7 @@ func TestStoreFailureLeavesTaskResumable(t *testing.T) {
 	}
 
 	// Same key, healthy store: the task finishes from where it stopped.
-	got, created, err := newRelay(t, mem, Options{}).Submit(ctx, SubmitRequest{
+	got, created, err := submitAndRun(ctx, newRelay(t, mem, Options{}), SubmitRequest{
 		IdempotencyKey: "k", Calls: calls("sha256", `{"text":"a"}`, "sha256", `{"text":"b"}`),
 	})
 	if err != nil {
@@ -353,7 +401,7 @@ func TestStoreFailureLeavesTaskResumable(t *testing.T) {
 }
 
 func TestGetUnknown(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{})
+	r := newRelay(t, memory.New(), Options{})
 	if _, err := r.Get(context.Background(), "task_nope"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Get err = %v", err)
 	}
@@ -364,12 +412,12 @@ func TestGetUnknown(t *testing.T) {
 
 func TestShutdownInterruptsAndLeavesCallsOpen(t *testing.T) {
 	ctx := context.Background()
-	store := eventstore.NewMemory()
+	store := memory.New()
 	r := newRelay(t, store, Options{})
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, _, err := r.Submit(ctx, SubmitRequest{IdempotencyKey: "long", Calls: calls("sleep", `{"ms":5000}`)})
+		_, _, err := submitAndRun(ctx, r, SubmitRequest{IdempotencyKey: "long", Calls: calls("sleep", `{"ms":5000}`)})
 		errCh <- err
 	}()
 	// Wait until the call has started.
@@ -403,7 +451,7 @@ func TestShutdownInterruptsAndLeavesCallsOpen(t *testing.T) {
 		t.Fatalf("call status = %s, want running (open)", tk.Calls[0].Status)
 	}
 	r2 := newRelay(t, store, Options{})
-	_, _, err := r2.Submit(ctx, SubmitRequest{IdempotencyKey: "long", Calls: calls("sleep", `{"ms":1}`)})
+	_, _, err := submitAndRun(ctx, r2, SubmitRequest{IdempotencyKey: "long", Calls: calls("sleep", `{"ms":1}`)})
 	if !errors.Is(err, ErrIdempotencyMismatch) {
 		t.Fatalf("different body must still be rejected, got %v", err)
 	}
@@ -418,13 +466,109 @@ func TestShutdownInterruptsAndLeavesCallsOpen(t *testing.T) {
 }
 
 func TestShutdownWhenIdle(t *testing.T) {
-	r := newRelay(t, eventstore.NewMemory(), Options{})
+	r := newRelay(t, memory.New(), Options{})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := r.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.Submit(ctx, SubmitRequest{Calls: calls("sha256", `{}`)}); !errors.Is(err, ErrShuttingDown) {
+	if _, _, err := submitAndRun(ctx, r, SubmitRequest{Calls: calls("sha256", `{}`)}); !errors.Is(err, ErrShuttingDown) {
 		t.Errorf("Submit after Shutdown err = %v", err)
+	}
+}
+
+func TestSubmitQueuesAndReturnsAtOnce(t *testing.T) {
+	ctx := context.Background()
+	q := inproc.New()
+	p := &probe{}
+	r := newRelay(t, memory.New(), Options{Queue: q}, p.tool())
+
+	got, created, err := r.Submit(ctx, SubmitRequest{IdempotencyKey: "q", Calls: calls("probe", `{}`)})
+	if err != nil || !created || got.Status != task.StatusPending {
+		t.Fatalf("Submit = %+v, %v, %v; want a pending, created task", got, created, err)
+	}
+	if p.calls.Load() != 0 {
+		t.Error("Submit ran the task itself")
+	}
+	msg, err := q.Claim(ctx)
+	if err != nil || msg.TaskID != got.ID {
+		t.Fatalf("queue holds %+v, %v; want task %s", msg, err, got.ID)
+	}
+	if err := q.Done(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+
+	// A finished task is not queued again on a retried Submit.
+	if _, err := r.Run(ctx, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.Submit(ctx, SubmitRequest{IdempotencyKey: "q", Calls: calls("probe", `{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := q.Claim(ctx); !errors.Is(err, queue.ErrClosed) {
+		t.Errorf("a finished task was queued again: %+v", msg)
+	}
+}
+
+func TestResumeOpenQueuesOnlyOpenTasks(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	first := newRelay(t, store, Options{})
+	done, _, err := submitAndRun(ctx, first, SubmitRequest{IdempotencyKey: "done", Calls: calls("sha256", `{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, _, err := first.Submit(ctx, SubmitRequest{IdempotencyKey: "open", Calls: calls("sha256", `{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// "Restart": a new relay on the same store with an empty queue.
+	q := inproc.New()
+	second := newRelay(t, store, Options{Queue: q})
+	n, err := second.ResumeOpen(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("ResumeOpen = %d, %v; want 1", n, err)
+	}
+	msg, err := q.Claim(ctx)
+	if err != nil || msg.TaskID != open.ID || msg.TaskID == done.ID {
+		t.Fatalf("queued %+v, %v; want only %s", msg, err, open.ID)
+	}
+}
+
+func TestWait(t *testing.T) {
+	ctx := context.Background()
+	r := newRelay(t, memory.New(), Options{PollInterval: time.Millisecond})
+	tsk, _, err := r.Submit(ctx, SubmitRequest{Calls: calls("sha256", `{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Not run yet, and the caller's ctx is already over: the latest state.
+	over, cancel := context.WithCancel(ctx)
+	cancel()
+	got, err := r.Wait(over, tsk.ID)
+	if err != nil || got.Status != task.StatusPending {
+		t.Fatalf("Wait on an ended ctx = %+v, %v; want pending", got, err)
+	}
+
+	// Run in the background (what a worker does); Wait sees it finish.
+	ran := make(chan error, 1)
+	go func() {
+		_, err := r.Run(ctx, tsk.ID)
+		ran <- err
+	}()
+	got, err = r.Wait(ctx, tsk.ID)
+	if err != nil || got.Status != task.StatusCompleted {
+		t.Fatalf("Wait = %+v, %v; want completed", got, err)
+	}
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Wait(ctx, "task_nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Wait on a missing task = %v", err)
 	}
 }

@@ -8,8 +8,9 @@
 // checks at write time.
 //
 // The package knows nothing about tasks: events are a type name plus a JSON
-// body. A DynamoDB store can implement the same Store interface with a
-// conditional put on (PK=stream, SK=version).
+// body. This package is the port: the interface and its types. Adapters live
+// in sub-packages (memory, file, dynamodb) and all pass one
+// contract suite, eventstoretest.Run.
 package eventstore
 
 import (
@@ -54,6 +55,12 @@ type Store interface {
 	// Load returns every record of a stream, oldest first.
 	// A stream that does not exist gives an empty slice and no error.
 	Load(ctx context.Context, stream string) ([]Record, error)
+
+	// Streams returns the names of every stream, sorted. The relay uses it
+	// once at start-up to find tasks left open. It reads the whole store;
+	// fine for a file, a Scan on DynamoDB (an index of open tasks would
+	// replace it when that gets slow).
+	Streams(ctx context.Context) ([]string, error)
 
 	// Close releases resources. Append and Load return ErrClosed after it;
 	// closing twice is allowed and returns nil.

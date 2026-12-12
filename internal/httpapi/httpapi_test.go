@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/zima-oss/agentrelay/internal/eventstore"
+	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
+	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/relay"
 	"github.com/zima-oss/agentrelay/internal/task"
 	"github.com/zima-oss/agentrelay/internal/tools"
@@ -18,23 +20,27 @@ import (
 
 // newServer starts a real HTTP server on a random local port.
 // httptest.NewServer is cheap enough to use one per test.
-func newServer(t *testing.T) *httptest.Server {
+// It returns the relay too: no worker runs here, so a test that wants a
+// task's outcome calls Run itself, as a worker would.
+func newServer(t *testing.T) (*httptest.Server, *relay.Relay) {
 	t.Helper()
 	reg, err := tools.NewRegistry(tools.Builtins()...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl, err := relay.New(relay.Options{Store: eventstore.NewMemory(), Tools: reg})
+	jobs := inproc.New()
+	rl, err := relay.New(relay.Options{Store: memory.New(), Queue: jobs, Tools: reg})
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	log := slog.New(slog.DiscardHandler)
 	mux := http.NewServeMux()
 	Register(mux, rl, log)
 	mux.HandleFunc("GET /panic", func(http.ResponseWriter, *http.Request) { panic("oops") })
 	srv := httptest.NewServer(Middleware(log)(mux))
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, rl
 }
 
 func do(t *testing.T, method, url, key, body string) (int, http.Header, []byte) {
@@ -61,18 +67,23 @@ func do(t *testing.T, method, url, key, body string) (int, http.Header, []byte) 
 const okBody = `{"calls":[{"tool":"sha256","args":{"text":"abc"}},{"tool":"text_stats","args":{"text":"hi"}}]}`
 
 func TestSubmitAndGet(t *testing.T) {
-	srv := newServer(t)
+	srv, rl := newServer(t)
 
 	code, hdr, body := do(t, "POST", srv.URL+"/v1/tasks", "key-1", okBody)
-	if code != http.StatusCreated {
+	if code != http.StatusAccepted {
 		t.Fatalf("POST = %d %s", code, body)
 	}
-	var created task.Task
-	if err := json.Unmarshal(body, &created); err != nil {
+	var accepted task.Task
+	if err := json.Unmarshal(body, &accepted); err != nil {
 		t.Fatal(err)
 	}
-	if created.Status != task.StatusCompleted || hdr.Get("Location") != "/v1/tasks/"+created.ID {
-		t.Fatalf("status=%s location=%s", created.Status, hdr.Get("Location"))
+	if accepted.Status != task.StatusPending || hdr.Get("Location") != "/v1/tasks/"+accepted.ID {
+		t.Fatalf("status=%s location=%s", accepted.Status, hdr.Get("Location"))
+	}
+	// What the worker would do.
+	created, err := rl.Run(t.Context(), accepted.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// Retry with the same key: 200, same task, nothing re-run.
@@ -97,9 +108,9 @@ func TestSubmitAndGet(t *testing.T) {
 }
 
 func TestErrors(t *testing.T) {
-	srv := newServer(t)
+	srv, _ := newServer(t)
 	// Seed a task for the mismatch case.
-	if code, _, b := do(t, "POST", srv.URL+"/v1/tasks", "used", okBody); code != http.StatusCreated {
+	if code, _, b := do(t, "POST", srv.URL+"/v1/tasks", "used", okBody); code != http.StatusAccepted {
 		t.Fatalf("seed: %d %s", code, b)
 	}
 

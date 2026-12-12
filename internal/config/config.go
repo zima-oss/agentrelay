@@ -23,6 +23,8 @@ type Config struct {
 	DataFile string
 	// MaxParallel caps how many tool calls of one task run at the same time.
 	MaxParallel int
+	// Workers is how many tasks run at the same time (worker goroutines).
+	Workers int
 	// TaskTimeout bounds one whole task run, independent of the caller.
 	TaskTimeout time.Duration
 	// ShutdownTimeout bounds graceful shutdown: in-flight requests get this long.
@@ -42,6 +44,7 @@ func Default() Config {
 		Addr:            "127.0.0.1:8080",
 		DataFile:        "data/events.jsonl",
 		MaxParallel:     4,
+		Workers:         4,
 		TaskTimeout:     30 * time.Second,
 		ShutdownTimeout: 10 * time.Second,
 		LogLevel:        slog.LevelInfo,
@@ -68,15 +71,26 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.DataFile = path
 		}
 	}
-	if v, ok := lookup(getenv, "AGENTRELAY_MAX_PARALLEL"); ok {
-		parallel, err := strconv.Atoi(v)
+	counts := []struct {
+		name string
+		dst  *int
+	}{
+		{"AGENTRELAY_MAX_PARALLEL", &cfg.MaxParallel},
+		{"AGENTRELAY_WORKERS", &cfg.Workers},
+	}
+	for _, setting := range counts {
+		value, ok := lookup(getenv, setting.name)
+		if !ok {
+			continue
+		}
+		count, err := strconv.Atoi(value)
 		switch {
 		case err != nil:
-			errs = append(errs, fmt.Errorf("AGENTRELAY_MAX_PARALLEL: %w", err))
-		case parallel < 1 || parallel > 64:
-			errs = append(errs, fmt.Errorf("AGENTRELAY_MAX_PARALLEL: %d is outside 1..64", parallel))
+			errs = append(errs, fmt.Errorf("%s: %w", setting.name, err))
+		case count < 1 || count > 64:
+			errs = append(errs, fmt.Errorf("%s: %d is outside 1..64", setting.name, count))
 		default:
-			cfg.MaxParallel = parallel
+			*setting.dst = count
 		}
 	}
 	durations := []struct {

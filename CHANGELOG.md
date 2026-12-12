@@ -7,6 +7,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Async tasks: queue port `internal/queue` (contract suite `queuetest`) with the `inproc`
+  adapter, workers in `internal/worker` (`AGENTRELAY_WORKERS`, retries, give-up), `relay.Wait`
+  and `relay.ResumeOpen`: a restart finishes tasks a crash or shutdown left open.
+  MCP `get_task` takes `wait_s`; `run_code` waits for its result.
 - Sandbox port `internal/sandbox` (Runner, Request, Result, one contract suite in
   `sandboxtest`) and the `docker` adapter: a fresh container per run with no network, read-only
   root, `nobody`, no capabilities, memory/CPU/pids limits, removed also on timeout; images
@@ -27,6 +31,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `POST /v1/tasks` answers `202 Accepted` with the task pending; MCP `submit_task` returns at
+  once. Graceful shutdown gives running tasks the grace period, then interrupts them.
+- Event store in port layout: `internal/eventstore` (interface, `Streams` added),
+  `eventstore/memory`, `eventstore/file`, one contract suite `eventstoretest`.
 - Build tag for tests that need AWS is `aws` (was `integration`); `just test` passes no tag,
   `just check` vets and lints with it.
 - The graceful-shutdown test waits for the task to exist instead of sleeping.

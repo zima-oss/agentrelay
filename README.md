@@ -12,7 +12,7 @@ Status: experimental; runs locally.
 
 ```
 agent ──MCP (Streamable HTTP)──┐
-                               ├─> relay ──errgroup──> tools (sha256, text_stats, sleep, fail, run_code)
+                               ├─> relay ──queue──> worker ──errgroup──> tools (sha256, text_stats, sleep, fail, run_code)
 client ──HTTP /v1/tasks────────┘     │                       └─> sandbox: docker run --network none
                                      └──append──> event store (JSONL file now, DynamoDB next)
 ```
@@ -57,8 +57,8 @@ these MCP tools:
 | MCP tool | What it does |
 |---|---|
 | `list_relay_tools` | tools a task can call, with argument shapes |
-| `submit_task` | create a task of 1–32 calls and run them in parallel |
-| `get_task` | task state, rebuilt from events |
+| `submit_task` | create a task of 1–32 calls; returns at once, a worker runs them in parallel |
+| `get_task` | task state, rebuilt from events; `wait_s` (up to 25) waits for the end |
 | `get_task_events` | raw event history |
 | `run_code` | run one Python or Node snippet in the sandbox; recorded as a one-call task |
 
@@ -74,7 +74,7 @@ code's result; the task fails only when the code could not run.
 
 | Method and path | Result |
 |---|---|
-| `POST /v1/tasks` | `201` new task, `200` same `Idempotency-Key` seen before, `400` bad request, `422` key reused with a different body |
+| `POST /v1/tasks` | `202` new task, queued (poll its `Location`), `200` same `Idempotency-Key` seen before, `400` bad request, `422` key reused with a different body |
 | `GET /v1/tasks/{id}` | task state |
 | `GET /v1/tasks/{id}/events` | event history |
 | `GET /healthz` | liveness |
@@ -87,8 +87,9 @@ code's result; the task fails only when the code could not run.
 | `AGENTRELAY_ADDR` | `127.0.0.1:8080` | listen address |
 | `AGENTRELAY_DATA_FILE` | `data/events.jsonl` | event log; `memory` keeps nothing on disk |
 | `AGENTRELAY_MAX_PARALLEL` | `4` | tool calls of one task at once (1–64) |
+| `AGENTRELAY_WORKERS` | `4` | tasks at once (1–64) |
 | `AGENTRELAY_TASK_TIMEOUT` | `30s` | limit for one task run |
-| `AGENTRELAY_SHUTDOWN_TIMEOUT` | `10s` | grace period on SIGTERM |
+| `AGENTRELAY_SHUTDOWN_TIMEOUT` | `10s` | grace period on SIGTERM: requests and running tasks get this long |
 | `AGENTRELAY_LOG_LEVEL` | `info` | `debug` also logs each MCP method |
 | `AGENTRELAY_LOG_FORMAT` | `json` | `json` or `text` |
 | `AGENTRELAY_ALLOWED_HOSTS` | (none) | more host names clients use, comma-separated; localhost, the listen host and IP addresses are always accepted, any other `Host` gets 421 |
@@ -99,15 +100,21 @@ code's result; the task fails only when the code could not run.
   events (`TaskCreated`, `ToolCallStarted`, `ToolCallFinished`, `TaskCompleted`,
   `TaskFailed`) and the state is a fold over them (`internal/task`).
 - **Optimistic locking.** Every append names the version it expects. A stale
-  writer gets `ErrConflict` and nothing is written (`internal/eventstore`).
+  writer gets `ErrConflict` and nothing is written (port `internal/eventstore`,
+  adapters `file` and `memory`, one contract suite `eventstoretest`).
+- **Async tasks.** Submit records `TaskCreated` and puts the task id on a queue
+  (port `internal/queue`, adapter `inproc`); workers (`internal/worker`) claim
+  ids and run them. A message is only "task X has work": a duplicate costs one
+  read, so at-least-once delivery is safe.
 - **Idempotency.** The task id is derived from the `Idempotency-Key`, so
   "create once" is "append the first event to an empty stream", which the
   store checks atomically. The same key with a different body is rejected.
 - **Parallel calls.** `errgroup` with `SetLimit` runs the calls; one mutex
   serializes the appends of a task; `singleflight` makes duplicate submits
   share one run (`internal/relay`).
-- **Resume.** A call that started but never finished is run again on the next
-  submit with the same key, so tools must tolerate being run twice.
+- **Resume.** At start-up every unfinished task goes back on the queue
+  (`relay.ResumeOpen`); a call that started but never finished runs again, so
+  tools must tolerate being run twice.
 - **Graceful shutdown.** SIGTERM stops new connections, waits for in-flight
   requests and task runs, then closes the store (`cmd/agentrelay`).
 
@@ -132,7 +139,6 @@ go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchm
 
 Ideas, not promises:
 
-- Async tasks: a queue and a worker; a restart resumes open tasks.
 - Traces: OpenTelemetry, Jaeger locally.
 - The agent writes the code: an LLM port with a fake and one real model.
 - AWS data: DynamoDB event store, SQS queue, Terraform.
