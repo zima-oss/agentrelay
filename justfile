@@ -28,6 +28,11 @@ run *args:
 test:
     go test -race -count=1 ./...
 
+# Tests against the real Claude API (and Docker for the agent loop). By hand only:
+# needs ANTHROPIC_API_KEY, costs a few cents per run.
+test-anthropic:
+    go test -race -count=1 -tags anthropic,docker -run Live -v ./internal/llm/anthropic ./internal/agent
+
 jaeger_image := "jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e"
 
 # Start Jaeger (UI on :16686, OTLP/HTTP on :4318), in the background until `just jaeger-stop`.

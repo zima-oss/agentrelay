@@ -2,7 +2,7 @@
 //
 // These are the relay's own tools (the work a task does), not MCP tools.
 // The MCP server exposes task operations; a task then runs these tools.
-// run_code reaches the sandbox through the same Func signature.
+// run_code and solve reach the sandbox through the same Func signature.
 package tools
 
 import (
@@ -35,6 +35,10 @@ type Tool struct {
 	// Args is a short human hint for the arguments, e.g. `{"text": string}`.
 	Args string
 	Run  Func
+	// Timeout is how long a task with this tool may run; 0 means the
+	// relay's TaskTimeout. A longer one wins: a task gets the largest
+	// timeout among its calls' tools.
+	Timeout time.Duration
 }
 
 // ErrUnknownTool is returned for a name the registry does not have.
@@ -65,6 +69,11 @@ func NewRegistry(builtins ...Tool) (*Registry, error) {
 func (r *Registry) Has(name string) bool {
 	_, ok := r.byName[name]
 	return ok
+}
+
+// Timeout returns a tool's own timeout, 0 when it has none or is unknown.
+func (r *Registry) Timeout(name string) time.Duration {
+	return r.byName[name].Timeout
 }
 
 // List returns all tools sorted by name.

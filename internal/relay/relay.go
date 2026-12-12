@@ -312,20 +312,25 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 	// disconnects, r.Context() is cancelled, and the task would stop half
 	// way. WithoutCancel keeps the values (trace ids, loggers) but drops
 	// the cancellation; WithTimeout puts our own limit back.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), r.taskTimeout)
-	defer cancel()
-	// ...and the relay's own shutdown signal back: AfterFunc calls cancel
-	// when r.base is cancelled. stop() unregisters it when run returns.
-	stop := context.AfterFunc(r.base, cancel)
+	base, cancelBase := context.WithCancel(context.WithoutCancel(parent))
+	defer cancelBase()
+	// ...and the relay's own shutdown signal back: AfterFunc calls
+	// cancelBase when r.base is cancelled. stop() unregisters it on return.
+	stop := context.AfterFunc(r.base, cancelBase)
 	defer stop()
 
-	tsk, err := r.Get(ctx, id)
+	getCtx, cancelGet := context.WithTimeout(base, storeWriteTimeout)
+	tsk, err := r.Get(getCtx, id)
+	cancelGet()
 	if err != nil {
 		return nil, err
 	}
 	if tsk.Status.Terminal() {
 		return tsk, nil
 	}
+	timeout := r.timeoutFor(tsk)
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
 
 	// A worker's ctx carries no trace: continue the one that submitted the
 	// task, stored in TaskCreated. So the submit, the run and every tool
@@ -405,7 +410,7 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 	if _, ok := closing.(task.TaskCompleted); !ok && timedOut {
 		// Same reason whether the deadline stopped a running call or kept
 		// one from starting, so the answer does not depend on MaxParallel.
-		closing = task.TaskFailed{Reason: fmt.Sprintf("task timed out after %s", r.taskTimeout), At: r.now().UTC()}
+		closing = task.TaskFailed{Reason: fmt.Sprintf("task timed out after %s", timeout), At: r.now().UTC()}
 	}
 	if err := rec.record(closing); err != nil {
 		runErr = fmt.Errorf("finish task %s: %w", id, errors.Join(werr, err))
@@ -414,6 +419,16 @@ func (r *Relay) run(parent context.Context, id string) (*task.Task, error) {
 	r.log.InfoContext(ctx, "task finished", "task_id", id, "status", rec.task.Status, "version", rec.task.Version)
 	span.SetAttributes(attribute.String("task.status", string(rec.task.Status)))
 	return rec.task, nil
+}
+
+// timeoutFor is the task's deadline: TaskTimeout, or the largest timeout
+// of a tool it calls when that is longer (an agent loop needs minutes).
+func (r *Relay) timeoutFor(tsk *task.Task) time.Duration {
+	timeout := r.taskTimeout
+	for _, call := range tsk.Calls {
+		timeout = max(timeout, r.tools.Timeout(call.Tool))
+	}
+	return timeout
 }
 
 // endSpan marks a span failed when err is set, then ends it. A failed tool

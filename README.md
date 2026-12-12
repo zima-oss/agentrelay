@@ -62,6 +62,20 @@ these MCP tools:
 | `get_task_events` | raw event history |
 | `run_code` | run one Python or Node snippet in the sandbox; recorded as a one-call task |
 
+### Solve: a model writes and runs the code
+
+```bash
+export ANTHROPIC_API_KEY=...   # the Claude API key; without it the solve tool is off
+just sandbox-pull && just run
+```
+
+The MCP tool `solve` takes a task in plain words. Claude (`claude-opus-5-5` by default) writes
+a Python or Node program and runs it with `run_code` in the sandbox. A failed run's stderr goes
+back to the model, which fixes the program. At most `AGENTRELAY_AGENT_RUNS` runs. The task's
+journal records the answer, every run and the token usage. The key is never logged or traced
+and goes only to an https URL; redirects are refused (ADR 0010). `just test-anthropic` runs the
+real-API tests by hand.
+
 ### Traces
 
 ```bash
@@ -108,6 +122,10 @@ code's result; the task fails only when the code could not run.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | (none) | OTLP/HTTP base URL (`/v1/traces` is added); unset means no tracing |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | (none) | full traces URL; wins over the base URL |
 | `OTEL_SERVICE_NAME` | `agentrelay` | service name in traces |
+| `ANTHROPIC_API_KEY` | (none) | Claude API key; unset means no `solve` tool. Never logged |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Claude API URL; https only |
+| `AGENTRELAY_MODEL` | `claude-opus-5-5` | Claude model id |
+| `AGENTRELAY_AGENT_RUNS` | `3` | sandbox runs one `solve` may use, 1..64 |
 | `AGENTRELAY_ALLOWED_HOSTS` | (none) | more host names clients use, comma-separated; localhost, the listen host and IP addresses are always accepted, any other `Host` gets 421 |
 
 ## How it works
@@ -156,7 +174,6 @@ go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchm
 
 Ideas, not promises:
 
-- The agent writes the code: an LLM port with a fake and one real model.
 - AWS data: DynamoDB event store, SQS queue, Terraform.
 - AWS compute: Lambda serving MCP, sandbox runs on Fargate `RunTask`, traces in X-Ray.
 - Release binaries with GoReleaser.

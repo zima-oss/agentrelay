@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/zima-oss/agentrelay/internal/agent"
 	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
 	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/relay"
@@ -43,7 +45,14 @@ func connectTraced(t *testing.T, tracer trace.Tracer) *mcp.ClientSession {
 		}
 		return sandbox.Result{Stdout: string(req.Language) + ": " + req.Code}, nil
 	})
-	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(fake))...)
+	// A fake agent: answers 42, and fails for the task "fail".
+	solve := func(_ context.Context, text string) (agent.Result, error) {
+		if text == "fail" {
+			return agent.Result{}, errors.New("model unavailable")
+		}
+		return agent.Result{Outcome: agent.Answered, Answer: "42", Runs: []agent.Run{}, Turns: 1}, nil
+	}
+	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(fake), tools.Solve(solve))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +115,7 @@ func TestListsTools(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if got := strings.Join(names, ","); got != "get_task,get_task_events,list_relay_tools,run_code,submit_task" {
+	if got := strings.Join(names, ","); got != "get_task,get_task_events,list_relay_tools,run_code,solve,submit_task" {
 		t.Errorf("tools = %s", got)
 	}
 }
@@ -116,7 +125,7 @@ func TestSubmitGetEvents(t *testing.T) {
 
 	var listed ListToolsOutput
 	call(t, cs, "list_relay_tools", map[string]any{}, &listed)
-	if len(listed.Tools) != 5 { // the four builtins and run_code
+	if len(listed.Tools) != 6 { // the four builtins, run_code and solve
 		t.Fatalf("relay tools = %+v", listed.Tools)
 	}
 
@@ -257,5 +266,21 @@ func TestMethodSpans(t *testing.T) {
 	}
 	if got.Status().Code.String() != "Error" {
 		t.Errorf("a tool error must mark the span; status %s", got.Status().Code)
+	}
+}
+
+func TestSolve(t *testing.T) {
+	cs := connect(t)
+
+	var ok SolveOutput
+	call(t, cs, "solve", map[string]any{"task": "what is 6*7?"}, &ok)
+	if ok.Status != "completed" || ok.Outcome != agent.Answered || ok.Answer != "42" || ok.TaskID == "" {
+		t.Fatalf("solve = %+v", ok)
+	}
+
+	var failed SolveOutput
+	call(t, cs, "solve", map[string]any{"task": "fail"}, &failed)
+	if failed.Status != "failed" || !strings.Contains(failed.Error, "model unavailable") {
+		t.Fatalf("failed solve = %+v", failed)
 	}
 }

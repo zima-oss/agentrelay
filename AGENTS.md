@@ -35,6 +35,7 @@ just run         # local server on 127.0.0.1:8080, events in data/events.jsonl
 just test-docker # sandbox contract + e2e against real Docker (by hand; pulls pinned images)
 just fuzz FuzzDecode ./internal/task 30s
 just bench       # replay benchmark
+just test-anthropic   # real Claude API tests (by hand: needs ANTHROPIC_API_KEY, costs cents)
 just release-check    # goreleaser check
 just release-snapshot # every release archive into dist/, nothing published
 ```

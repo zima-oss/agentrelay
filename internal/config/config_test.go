@@ -80,6 +80,39 @@ func TestLoad(t *testing.T) {
 			},
 		},
 		{
+			name: "Claude API settings",
+			env: map[string]string{
+				"ANTHROPIC_API_KEY": "sk-ant-xyz", "ANTHROPIC_BASE_URL": "https://proxy.internal/anthropic",
+				"AGENTRELAY_MODEL": "claude-sonnet-5-5", "AGENTRELAY_AGENT_RUNS": "5",
+			},
+			want: func(c *Config) {
+				c.AnthropicKey = NewSecret("sk-ant-xyz")
+				c.AnthropicBaseURL = "https://proxy.internal/anthropic"
+				c.Model = "claude-sonnet-5-5"
+				c.AgentRuns = 5
+			},
+		},
+		{
+			name:    "the Claude API only over https",
+			env:     map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "http://api.anthropic.com"},
+			wantErr: []string{"ANTHROPIC_BASE_URL"},
+		},
+		{
+			name:    "no password in the Claude API URL",
+			env:     map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://u:hunter2@api.anthropic.com"},
+			wantErr: []string{"ANTHROPIC_BASE_URL"},
+		},
+		{
+			name:    "no token in the Claude API URL's query",
+			env:     map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gw.internal/?token=abc"},
+			wantErr: []string{"ANTHROPIC_BASE_URL"},
+		},
+		{
+			name: "an http Claude API URL is fine while no key uses it",
+			env:  map[string]string{"ANTHROPIC_BASE_URL": "http://localhost:3128"},
+			want: func(c *Config) { c.AnthropicBaseURL = "http://localhost:3128" },
+		},
+		{
 			name: "OTLP base endpoint gets the traces path",
 			env:  map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318/", "OTEL_SERVICE_NAME": "relay-dev"},
 			want: func(c *Config) {

@@ -8,6 +8,8 @@
 //	get_task_events   the raw event history
 //	run_code          run one snippet in the sandbox, as a one-call task
 //	                  (only when the relay has the run_code tool)
+//	solve             a model writes and runs code until it has the answer,
+//	                  as a one-call task (only with a Claude API key)
 package mcpserver
 
 import (
@@ -28,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/zima-oss/agentrelay/internal/agent"
 	"github.com/zima-oss/agentrelay/internal/relay"
 	"github.com/zima-oss/agentrelay/internal/sandbox"
 	"github.com/zima-oss/agentrelay/internal/task"
@@ -91,6 +94,18 @@ func NewServer(rel *relay.Relay, version string, log *slog.Logger, tracer trace.
 			Annotations:  &mcp.ToolAnnotations{IdempotentHint: true, OpenWorldHint: new(false)},
 			OutputSchema: schemaFor[RunCodeOutput](anySchema),
 		}, hdl.runCode)
+	}
+	if rel.Tools().Has(tools.SolveName) {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "solve",
+			Description: "Solve a task by computation: a language model writes a Python or Node program, runs it in " +
+				"the sandbox, reads any error and fixes the program, for a few runs at most. Returns the answer and every " +
+				"run. Takes up to a few minutes; recorded as a task with one solve call. If the status is not completed " +
+				"or failed, poll get_task with the task_id instead of calling solve again; pass an idempotency_key so a " +
+				"retry does not pay for a second solve.",
+			Annotations:  &mcp.ToolAnnotations{OpenWorldHint: new(true)},
+			OutputSchema: schemaFor[SolveOutput](anySchema),
+		}, hdl.solve)
 	}
 	return server
 }
@@ -286,6 +301,22 @@ type RunCodeOutput struct {
 	Error string `json:"error,omitempty" jsonschema:"why the code could not run (bad request, sandbox unavailable, task timeout)"`
 }
 
+// SolveInput is the input of solve.
+type SolveInput struct {
+	Task           string `json:"task" jsonschema:"what to compute, in plain words"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"optional; reusing a key returns the earlier solve instead of paying for a new one"`
+}
+
+// SolveOutput is the result of solve: the task that recorded it and, when
+// the loop ran, its outcome, answer and runs.
+type SolveOutput struct {
+	TaskID  string `json:"task_id"`
+	Status  string `json:"status" jsonschema:"task status: completed when the loop ran (whatever its outcome), failed when it could not"`
+	Created bool   `json:"created"`
+	agent.Result
+	Error string `json:"error,omitempty" jsonschema:"why the loop could not run (model or sandbox unavailable, task timeout)"`
+}
+
 // ---- handlers ----
 //
 // Returning a non-nil error from a typed handler makes the SDK send a tool
@@ -344,6 +375,36 @@ func (h *handlers) runCode(ctx context.Context, _ *mcp.CallToolRequest, input Ru
 	if len(call.Output) > 0 {
 		if err := json.Unmarshal(call.Output, &out.Result); err != nil {
 			return nil, RunCodeOutput{}, h.clientError(ctx, fmt.Errorf("decode run_code output of task %s: %w", tsk.ID, err))
+		}
+	}
+	return nil, out, nil
+}
+
+func (h *handlers) solve(ctx context.Context, _ *mcp.CallToolRequest, input SolveInput) (*mcp.CallToolResult, SolveOutput, error) {
+	args, err := json.Marshal(tools.SolveArgs{Task: input.Task})
+	if err != nil {
+		return nil, SolveOutput{}, fmt.Errorf("encode args: %w", err)
+	}
+	tsk, created, err := h.relay.Submit(ctx, relay.SubmitRequest{
+		IdempotencyKey: input.IdempotencyKey,
+		Calls:          []task.Call{{Tool: tools.SolveName, Args: args}},
+	})
+	if err != nil {
+		return nil, SolveOutput{}, h.clientError(ctx, err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, tools.SolveTimeout+10*time.Second)
+	defer cancel()
+	if tsk, err = h.relay.Wait(waitCtx, tsk.ID); err != nil {
+		return nil, SolveOutput{}, h.clientError(ctx, err)
+	}
+	out := SolveOutput{TaskID: tsk.ID, Status: string(tsk.Status), Created: created, Error: tsk.FailReason}
+	call := tsk.Calls[0]
+	if call.Error != "" {
+		out.Error = call.Error
+	}
+	if len(call.Output) > 0 {
+		if err := json.Unmarshal(call.Output, &out.Result); err != nil {
+			return nil, SolveOutput{}, h.clientError(ctx, fmt.Errorf("decode solve output of task %s: %w", tsk.ID, err))
 		}
 	}
 	return nil, out, nil

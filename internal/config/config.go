@@ -40,6 +40,15 @@ type Config struct {
 	TraceEndpoint string
 	// ServiceName names the service in traces (OTEL_SERVICE_NAME).
 	ServiceName string
+	// AnthropicKey is the Claude API key (ANTHROPIC_API_KEY). Unset: the
+	// solve tool is off. A Secret, so it never shows in logs.
+	AnthropicKey Secret
+	// AnthropicBaseURL is the Claude API base URL (ANTHROPIC_BASE_URL); https only.
+	AnthropicBaseURL string
+	// Model is the Claude model id (AGENTRELAY_MODEL).
+	Model string
+	// AgentRuns bounds the sandbox runs of one solve (AGENTRELAY_AGENT_RUNS).
+	AgentRuns int
 	// AllowedHosts are more host names clients use (AGENTRELAY_ALLOWED_HOSTS, comma-separated).
 	// See Hosts: a request naming any other host is refused.
 	AllowedHosts []string
@@ -57,6 +66,11 @@ func Default() Config {
 		LogLevel:        slog.LevelInfo,
 		LogFormat:       "json",
 		ServiceName:     "agentrelay",
+		// Defaults of the adapter and the agent, kept here as well so that
+		// the configuration says in one place what runs.
+		AnthropicBaseURL: "https://api.anthropic.com",
+		Model:            "claude-opus-5-5",
+		AgentRuns:        3,
 	}
 }
 
@@ -85,6 +99,7 @@ func Load(getenv func(string) string) (Config, error) {
 	}{
 		{"AGENTRELAY_MAX_PARALLEL", &cfg.MaxParallel},
 		{"AGENTRELAY_WORKERS", &cfg.Workers},
+		{"AGENTRELAY_AGENT_RUNS", &cfg.AgentRuns},
 	}
 	for _, setting := range counts {
 		value, ok := lookup(getenv, setting.name)
@@ -157,6 +172,22 @@ func Load(getenv func(string) string) (Config, error) {
 		if parsed, err := url.Parse(cfg.TraceEndpoint); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			errs = append(errs, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT: want an http(s) URL, got %q", cfg.TraceEndpoint))
 		}
+	}
+	if key, ok := lookup(getenv, "ANTHROPIC_API_KEY"); ok {
+		cfg.AnthropicKey = NewSecret(key)
+	}
+	if base, ok := lookup(getenv, "ANTHROPIC_BASE_URL"); ok {
+		cfg.AnthropicBaseURL = base
+	}
+	// The key goes to this URL: plain http would send it in the clear. A
+	// query or a user could hold a token that error messages then print.
+	// Checked only with a key: without one the URL is never used.
+	if parsed, err := url.Parse(cfg.AnthropicBaseURL); cfg.AnthropicKey.IsSet() &&
+		(err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "") {
+		errs = append(errs, errors.New("ANTHROPIC_BASE_URL: want an https URL without a user, password or query"))
+	}
+	if model, ok := lookup(getenv, "AGENTRELAY_MODEL"); ok {
+		cfg.Model = model
 	}
 	if name, ok := lookup(getenv, "OTEL_SERVICE_NAME"); ok {
 		cfg.ServiceName = name

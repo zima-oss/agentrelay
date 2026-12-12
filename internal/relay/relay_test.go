@@ -572,3 +572,32 @@ func TestWait(t *testing.T) {
 		t.Errorf("Wait on a missing task = %v", err)
 	}
 }
+
+// A tool with its own, longer timeout gets it for the whole task: the
+// agent loop needs minutes where the relay default is seconds. The tool
+// reads its deadline instead of waiting for it, so nothing here sleeps.
+func TestToolTimeoutExtendsTheTask(t *testing.T) {
+	var left atomic.Int64
+	slow := tools.Tool{
+		Name: "slow", Timeout: time.Hour,
+		Run: func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			if deadline, ok := ctx.Deadline(); ok {
+				left.Store(int64(time.Until(deadline)))
+			}
+			return json.RawMessage(`{}`), nil
+		},
+	}
+	r := newRelay(t, memory.New(), Options{TaskTimeout: time.Second}, slow)
+	tsk, _, err := submitAndRun(context.Background(), r, SubmitRequest{
+		Calls: []task.Call{{Tool: "slow"}, {Tool: "sha256", Args: json.RawMessage(`{"text":"x"}`)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tsk.Status != task.StatusCompleted {
+		t.Fatalf("status %s (%s)", tsk.Status, tsk.FailReason)
+	}
+	if got := time.Duration(left.Load()); got < 30*time.Minute {
+		t.Fatalf("the tool had %s left; want about the tool's hour, not the relay's second", got)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,11 +21,16 @@ import (
 // returns its base URL and a stop function that acts like SIGTERM.
 func start(t *testing.T, env map[string]string) (string, func() error) {
 	t.Helper()
+	return startLogged(t, env, io.Discard)
+}
+
+func startLogged(t *testing.T, env map[string]string, logOut io.Writer) (string, func() error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	addrCh := make(chan net.Addr, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, func(k string) string { return env[k] }, io.Discard, func(a net.Addr) { addrCh <- a })
+		done <- run(ctx, func(k string) string { return env[k] }, logOut, func(a net.Addr) { addrCh <- a })
 	}()
 	select {
 	case a := <-addrCh:
@@ -186,9 +193,7 @@ func TestGracefulShutdownLetsRunningTaskFinish(t *testing.T) {
 	base, stop := start(t, env)
 	url := post(t, base, "graceful", `{"calls":[{"tool":"sleep","args":{"ms":300}}]}`)
 	waitForStatus(t, url, "running")
-	// A 1ms grace may also run out on an open HTTP connection; that
-	// "deadline exceeded" is the interruption this test asks for.
-	if err := stop(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	if err := stop(); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
 
@@ -285,5 +290,57 @@ func TestGuardRefusesRebindingAndCrossSite(t *testing.T) {
 		if resp.StatusCode != tt.wantStatus {
 			t.Errorf("%s: status %d, want %d", tt.name, resp.StatusCode, tt.wantStatus)
 		}
+	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for the server's goroutines to write
+// while the test reads.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// With a key, solve is registered, and the key appears in no log line,
+// even at debug level. The task is empty on purpose: the agent rejects it
+// before any request, so the test makes no call to the API.
+func TestSolveIsOnWithAKeyThatNeverLogs(t *testing.T) {
+	const key = "sk-ant-main-test-secret"
+	logs := &lockedBuffer{}
+	base, stop := startLogged(t, map[string]string{
+		"AGENTRELAY_ADDR": "127.0.0.1:0", "AGENTRELAY_DATA_FILE": "memory",
+		"AGENTRELAY_LOG_LEVEL": "debug", "ANTHROPIC_API_KEY": key,
+	}, logs)
+	url := post(t, base, "solve-empty", `{"calls":[{"tool":"solve","args":{"task":""}}]}`)
+	waitForStatus(t, url, "failed")
+	resp, err := http.Get(url) //nolint:noctx // a test against its own local server
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "bad agent task") {
+		t.Errorf("task = %s", body)
+	}
+	out := logs.String()
+	if !strings.Contains(out, `"solve":true`) {
+		t.Errorf("the start line does not say solve is on: %s", out)
+	}
+	if strings.Contains(out, key) {
+		t.Fatal("the API key is in the logs")
 	}
 }

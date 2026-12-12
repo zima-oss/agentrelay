@@ -7,6 +7,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The agent writes the code: LLM port `internal/llm` with a scripted fake (`llmtest`) and the
+  Claude API adapter (`internal/llm/anthropic`, official Go SDK, `claude-opus-5-5`, server-side
+  refusal fallbacks); the agent loop `internal/agent` (model writes code, sandbox runs it,
+  failures go back, at most `AGENTRELAY_AGENT_RUNS` runs); relay and MCP tool `solve`.
+  Key hygiene: `config.Secret` never prints, https only, no redirects, nothing in spans.
+  `just test-anthropic` runs the real-API tests by hand.
+- Tools may set their own timeout; a task gets the largest among its calls' tools.
 - Traces: OpenTelemetry SDK with one OTLP/HTTP exporter configured by the standard
   `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME` variables (`internal/telemetry`); spans for
   each HTTP request (`otelhttp`), MCP method, task submit, task run, tool call and sandbox run.

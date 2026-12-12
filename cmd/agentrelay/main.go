@@ -21,12 +21,14 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/zima-oss/agentrelay/internal/agent"
 	"github.com/zima-oss/agentrelay/internal/config"
 	"github.com/zima-oss/agentrelay/internal/eventstore"
 	"github.com/zima-oss/agentrelay/internal/eventstore/file"
 	"github.com/zima-oss/agentrelay/internal/eventstore/memory"
 	"github.com/zima-oss/agentrelay/internal/httpapi"
 	"github.com/zima-oss/agentrelay/internal/httpserver"
+	"github.com/zima-oss/agentrelay/internal/llm/anthropic"
 	"github.com/zima-oss/agentrelay/internal/mcpserver"
 	"github.com/zima-oss/agentrelay/internal/queue/inproc"
 	"github.com/zima-oss/agentrelay/internal/relay"
@@ -91,7 +93,16 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	// run_code runs in throwaway docker containers (internal/sandbox/docker).
 	// Without docker the server still starts; run_code calls then fail with
 	// the reason, recorded in the task like any failed call.
-	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(sandbox.Traced(docker.Runner{}, tel.Tracer("agentrelay/sandbox"))))...)
+	runner := sandbox.Traced(docker.Runner{}, tel.Tracer("agentrelay/sandbox"))
+	builtins := append(tools.Builtins(), tools.RunCode(runner))
+	solve, err := newSolve(cfg, runner, tel)
+	if err != nil {
+		return err
+	}
+	if solve != nil {
+		builtins = append(builtins, *solve)
+	}
+	reg, err := tools.NewRegistry(builtins...)
 	if err != nil {
 		return err
 	}
@@ -168,7 +179,8 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
 	log.InfoContext(ctx, "agentrelay started", "addr", listener.Addr().String(), "version", version,
-		"data_file", cfg.DataFile, "max_parallel", cfg.MaxParallel, "workers", cfg.Workers, "resumed_tasks", resumed, "trace_endpoint", cfg.TraceEndpoint)
+		"data_file", cfg.DataFile, "max_parallel", cfg.MaxParallel, "workers", cfg.Workers, "resumed_tasks", resumed, "trace_endpoint", cfg.TraceEndpoint,
+		"solve", solve != nil, "model", cfg.Model)
 	if ready != nil {
 		ready(listener.Addr())
 	}
@@ -236,4 +248,28 @@ func openStore(cfg config.Config, log *slog.Logger) (eventstore.Store, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+// newSolve builds the solve tool: the agent loop on the Claude API and the
+// sandbox. No key, no tool (nil): the rest of the server works without it.
+// The key leaves its Secret here, once, for the client that sends it.
+func newSolve(cfg config.Config, runner sandbox.Runner, tel *telemetry.Telemetry) (*tools.Tool, error) {
+	if !cfg.AnthropicKey.IsSet() {
+		return nil, nil
+	}
+	model, err := anthropic.New(anthropic.Options{
+		APIKey: cfg.AnthropicKey.Reveal(), BaseURL: cfg.AnthropicBaseURL, Model: cfg.Model,
+		Tracer: tel.Tracer("agentrelay/llm"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claude api: %w", err)
+	}
+	solver, err := agent.New(agent.Options{
+		Model: model, Runner: runner, MaxRuns: cfg.AgentRuns, Tracer: tel.Tracer("agentrelay/agent"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
+	tool := tools.Solve(solver.Solve)
+	return &tool, nil
 }
