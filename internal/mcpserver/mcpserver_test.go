@@ -14,6 +14,7 @@ import (
 
 	"github.com/zima-oss/agentrelay/internal/eventstore"
 	"github.com/zima-oss/agentrelay/internal/relay"
+	"github.com/zima-oss/agentrelay/internal/sandbox"
 	"github.com/zima-oss/agentrelay/internal/tools"
 )
 
@@ -21,7 +22,17 @@ import (
 // SDK's own client to it over Streamable HTTP: the same path Claude Code uses.
 func connect(t *testing.T) *mcp.ClientSession {
 	t.Helper()
-	reg, err := tools.NewRegistry(tools.Builtins()...)
+	// A fake sandbox: echoes the code, and exits 1 for code "fail".
+	fake := sandbox.RunnerFunc(func(_ context.Context, req sandbox.Request) (sandbox.Result, error) {
+		if _, err := sandbox.Check(req); err != nil {
+			return sandbox.Result{}, err
+		}
+		if req.Code == "fail" {
+			return sandbox.Result{Stderr: "boom\n", ExitCode: 1}, nil
+		}
+		return sandbox.Result{Stdout: string(req.Language) + ": " + req.Code}, nil
+	})
+	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(fake))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +70,7 @@ func call(t *testing.T, cs *mcp.ClientSession, name string, args any, out any) *
 	return res
 }
 
-func TestListsFourTools(t *testing.T) {
+func TestListsTools(t *testing.T) {
 	cs := connect(t)
 	res, err := cs.ListTools(context.Background(), nil)
 	if err != nil {
@@ -73,7 +84,7 @@ func TestListsFourTools(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if got := strings.Join(names, ","); got != "get_task,get_task_events,list_relay_tools,submit_task" {
+	if got := strings.Join(names, ","); got != "get_task,get_task_events,list_relay_tools,run_code,submit_task" {
 		t.Errorf("tools = %s", got)
 	}
 }
@@ -83,7 +94,7 @@ func TestSubmitGetEvents(t *testing.T) {
 
 	var listed ListToolsOutput
 	call(t, cs, "list_relay_tools", map[string]any{}, &listed)
-	if len(listed.Tools) != 4 {
+	if len(listed.Tools) != 5 { // the four builtins and run_code
 		t.Fatalf("relay tools = %+v", listed.Tools)
 	}
 
@@ -162,5 +173,43 @@ func TestToolErrorsAreResultsNotProtocolErrors(t *testing.T) {
 				t.Errorf("error text %q does not contain %q", text, tt.want)
 			}
 		})
+	}
+}
+
+func TestRunCode(t *testing.T) {
+	cs := connect(t)
+
+	var ok RunCodeOutput
+	call(t, cs, "run_code", map[string]any{"language": "python", "code": "print(1)", "idempotency_key": "rc-1"}, &ok)
+	if ok.Status != "completed" || ok.Stdout != "python: print(1)" || ok.ExitCode != 0 || !ok.Created || ok.TaskID == "" {
+		t.Errorf("ran: %+v", ok)
+	}
+
+	// The same key returns the same run, recorded once.
+	var again RunCodeOutput
+	call(t, cs, "run_code", map[string]any{"language": "python", "code": "print(1)", "idempotency_key": "rc-1"}, &again)
+	if again.TaskID != ok.TaskID || again.Created {
+		t.Errorf("replay: %+v", again)
+	}
+
+	// A non-zero exit is the code's result: the task still completes.
+	var exited RunCodeOutput
+	call(t, cs, "run_code", map[string]any{"language": "node", "code": "fail"}, &exited)
+	if exited.Status != "completed" || exited.ExitCode != 1 || exited.Stderr != "boom\n" {
+		t.Errorf("exit 1: %+v", exited)
+	}
+
+	// Code that cannot run fails the task, and says why.
+	var bad RunCodeOutput
+	call(t, cs, "run_code", map[string]any{"language": "cobol", "code": "x"}, &bad)
+	if bad.Status != "failed" || !strings.Contains(bad.Error, "unknown language") {
+		t.Errorf("bad language: %+v", bad)
+	}
+
+	// The run is an ordinary task: its history is there.
+	var events EventsOutput
+	call(t, cs, "get_task_events", TaskInput{TaskID: ok.TaskID}, &events)
+	if len(events.Events) != 4 { // created, call started, call finished, task completed
+		t.Errorf("events = %d, want 4", len(events.Events))
 	}
 }

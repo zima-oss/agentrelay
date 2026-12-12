@@ -7,6 +7,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Sandbox port `internal/sandbox` (Runner, Request, Result, one contract suite in
+  `sandboxtest`) and the `docker` adapter: a fresh container per run with no network, read-only
+  root, `nobody`, no capabilities, memory/CPU/pids limits, removed also on timeout; images
+  `python:3.14-alpine` and `node:24-alpine` pinned by digest. A process runner exists only for
+  tests. Relay tool and MCP tool `run_code`; `just sandbox-pull`, `just test-docker`.
 - Event-sourced tasks with idempotent submit (derived task ids, request hash), optimistic locking
   and replay; an in-memory and a JSONL file event store with one contract test suite.
 - The relay: tool calls run in parallel with a bound, duplicate submits share one run, interrupted

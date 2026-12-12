@@ -1,11 +1,13 @@
 // Package mcpserver exposes the relay as an MCP server (Model Context
 // Protocol), using the official Go SDK. An agent such as Claude Code
-// connects over Streamable HTTP and gets four tools:
+// connects over Streamable HTTP and gets these tools:
 //
 //	list_relay_tools  what a task can run
 //	submit_task       create a task of N tool calls; they run in parallel
 //	get_task          task state, rebuilt from its events
 //	get_task_events   the raw event history
+//	run_code          run one snippet in the sandbox, as a one-call task
+//	                  (only when the relay has the run_code tool)
 package mcpserver
 
 import (
@@ -24,6 +26,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/zima-oss/agentrelay/internal/relay"
+	"github.com/zima-oss/agentrelay/internal/sandbox"
 	"github.com/zima-oss/agentrelay/internal/task"
 	"github.com/zima-oss/agentrelay/internal/tools"
 )
@@ -71,6 +74,16 @@ func NewServer(rel *relay.Relay, version string, log *slog.Logger) *mcp.Server {
 		Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 		OutputSchema: schemaFor[EventsOutput](anySchema),
 	}, hdl.events)
+	if rel.Tools().Has(tools.RunCodeName) {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "run_code",
+			Description: "Run one snippet of Python or Node in an isolated sandbox (no network, read-only file " +
+				"system except /tmp, limited memory and CPU) and return stdout, stderr and the exit code. " +
+				"The run is recorded as a task with one run_code call; see it with get_task_events.",
+			Annotations:  &mcp.ToolAnnotations{IdempotentHint: true, OpenWorldHint: new(false)},
+			OutputSchema: schemaFor[RunCodeOutput](anySchema),
+		}, hdl.runCode)
+	}
 	return server
 }
 
@@ -211,6 +224,24 @@ type EventsOutput struct {
 	Events []EventView `json:"events"`
 }
 
+// RunCodeInput is the input of run_code.
+type RunCodeInput struct {
+	Language       string `json:"language" jsonschema:"python or node"`
+	Code           string `json:"code" jsonschema:"the program; it reads nothing from stdin"`
+	TimeoutS       int    `json:"timeout_s,omitempty" jsonschema:"seconds before the run is killed, 1 to 20; default 10"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"optional; reusing a key returns the earlier run instead of running again"`
+}
+
+// RunCodeOutput is the result of run_code: the task that recorded the run
+// and, when the sandbox ran the code, what it printed and how it exited.
+type RunCodeOutput struct {
+	TaskID  string `json:"task_id"`
+	Status  string `json:"status" jsonschema:"task status: completed when the code ran (whatever its exit code), failed when it could not run"`
+	Created bool   `json:"created" jsonschema:"false when an earlier request with the same idempotency key made this task"`
+	sandbox.Result
+	Error string `json:"error,omitempty" jsonschema:"why the code could not run (bad request, sandbox unavailable, task timeout)"`
+}
+
 // ---- handlers ----
 //
 // Returning a non-nil error from a typed handler makes the SDK send a tool
@@ -237,6 +268,33 @@ func (h *handlers) submit(ctx context.Context, _ *mcp.CallToolRequest, input Sub
 	result := view(tsk)
 	result.Created = created
 	return nil, result, nil
+}
+
+// runCode submits a task with one run_code call, so a code run is durable
+// and visible in the event history like any other task.
+func (h *handlers) runCode(ctx context.Context, _ *mcp.CallToolRequest, input RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
+	args, err := json.Marshal(tools.RunCodeArgs{Language: input.Language, Code: input.Code, TimeoutS: input.TimeoutS})
+	if err != nil {
+		return nil, RunCodeOutput{}, fmt.Errorf("encode args: %w", err)
+	}
+	tsk, created, err := h.relay.Submit(ctx, relay.SubmitRequest{
+		IdempotencyKey: input.IdempotencyKey,
+		Calls:          []task.Call{{Tool: tools.RunCodeName, Args: args}},
+	})
+	if err != nil {
+		return nil, RunCodeOutput{}, h.clientError(ctx, err)
+	}
+	out := RunCodeOutput{TaskID: tsk.ID, Status: string(tsk.Status), Created: created, Error: tsk.FailReason}
+	call := tsk.Calls[0]
+	if call.Error != "" {
+		out.Error = call.Error
+	}
+	if len(call.Output) > 0 {
+		if err := json.Unmarshal(call.Output, &out.Result); err != nil {
+			return nil, RunCodeOutput{}, h.clientError(ctx, fmt.Errorf("decode run_code output of task %s: %w", tsk.ID, err))
+		}
+	}
+	return nil, out, nil
 }
 
 func (h *handlers) get(ctx context.Context, _ *mcp.CallToolRequest, input TaskInput) (*mcp.CallToolResult, TaskView, error) {

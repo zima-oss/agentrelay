@@ -32,6 +32,7 @@ way: [docs/adr](docs/adr).
 jst test gate    # what CI runs: just check, just test-json, just security, a 20 s fuzz
 just test        # go test -race without jackstay
 just run         # local server on 127.0.0.1:8080, events in data/events.jsonl
+just test-docker # sandbox contract + e2e against real Docker (by hand; pulls pinned images)
 just fuzz FuzzDecode ./internal/task 30s
 just bench       # replay benchmark
 just release-check    # goreleaser check

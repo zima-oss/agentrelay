@@ -25,6 +25,7 @@ import (
 	"github.com/zima-oss/agentrelay/internal/httpserver"
 	"github.com/zima-oss/agentrelay/internal/mcpserver"
 	"github.com/zima-oss/agentrelay/internal/relay"
+	"github.com/zima-oss/agentrelay/internal/sandbox/docker"
 	"github.com/zima-oss/agentrelay/internal/tools"
 )
 
@@ -67,7 +68,10 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 		runErr = errors.Join(runErr, store.Close())
 	}()
 
-	reg, err := tools.NewRegistry(tools.Builtins()...)
+	// run_code runs in throwaway docker containers (internal/sandbox/docker).
+	// Without docker the server still starts; run_code calls then fail with
+	// the reason, recorded in the task like any failed call.
+	reg, err := tools.NewRegistry(append(tools.Builtins(), tools.RunCode(docker.Runner{}))...)
 	if err != nil {
 		return err
 	}

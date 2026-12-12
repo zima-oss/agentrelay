@@ -2,7 +2,7 @@
 //
 // These are the relay's own tools (the work a task does), not MCP tools.
 // The MCP server exposes task operations; a task then runs these tools.
-// Untrusted code would run in a sandbox behind the same Func signature.
+// run_code reaches the sandbox through the same Func signature.
 package tools
 
 import (

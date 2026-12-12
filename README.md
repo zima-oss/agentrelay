@@ -12,14 +12,15 @@ Status: experimental; runs locally.
 
 ```
 agent ──MCP (Streamable HTTP)──┐
-                               ├─> relay ──errgroup──> tools (sha256, text_stats, sleep, fail)
-client ──HTTP /v1/tasks────────┘     │
+                               ├─> relay ──errgroup──> tools (sha256, text_stats, sleep, fail, run_code)
+client ──HTTP /v1/tasks────────┘     │                       └─> sandbox: docker run --network none
                                      └──append──> event store (JSONL file now, DynamoDB next)
 ```
 
 ## Quick start
 
-Needs Go 1.26+.
+Needs Go 1.27+. `run_code` also needs Docker (Docker Desktop on macOS and Windows, Docker
+Engine on Linux) and the two pinned images, pulled once with `just sandbox-pull`.
 
 ```bash
 go run ./cmd/agentrelay
@@ -50,7 +51,8 @@ claude mcp add --transport http agentrelay http://127.0.0.1:8080/mcp
 ```
 
 Then ask Claude Code to use agentrelay, for example: "submit one task that hashes
-'abc' and counts the words in 'hello world'". It gets four MCP tools:
+'abc' and counts the words in 'hello world'", or "run this Python in agentrelay". It gets
+these MCP tools:
 
 | MCP tool | What it does |
 |---|---|
@@ -58,6 +60,15 @@ Then ask Claude Code to use agentrelay, for example: "submit one task that hashe
 | `submit_task` | create a task of 1–32 calls and run them in parallel |
 | `get_task` | task state, rebuilt from events |
 | `get_task_events` | raw event history |
+| `run_code` | run one Python or Node snippet in the sandbox; recorded as a one-call task |
+
+### The sandbox
+
+`run_code` starts a fresh container per run (`internal/sandbox/docker`): no network, read-only
+root file system with a 16 MB `/tmp`, user `nobody`, no capabilities, 256 MB memory, one CPU,
+64 processes, 1–20 s timeout (default 10), 64 KiB of output per stream. Images are pinned by
+digest: `python:3.14-alpine` and `node:24-alpine`. A non-zero exit code or a timeout is the
+code's result; the task fails only when the code could not run.
 
 ## HTTP API
 
@@ -112,6 +123,7 @@ jst test gate                                                    # every commit:
 just test                                                        # the tests alone
 just check                                                       # gofmt, tidy, vet, golangci-lint
 just security                                                    # govulncheck, gosec
+just test-docker                                                 # sandbox contract + e2e against Docker
 go test ./internal/task -run='^$' -fuzz=FuzzDecode -fuzztime=30s # fuzz the event decoder
 go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchmark
 ```
@@ -120,7 +132,6 @@ go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchm
 
 Ideas, not promises:
 
-- Sandbox: run code in Docker without network (`run_code` over MCP).
 - Async tasks: a queue and a worker; a restart resumes open tasks.
 - Traces: OpenTelemetry, Jaeger locally.
 - The agent writes the code: an LLM port with a fake and one real model.

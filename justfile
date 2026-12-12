@@ -28,6 +28,14 @@ run *args:
 test:
     go test -race -count=1 ./...
 
+# Pull the pinned sandbox images (the docker adapter never pulls on its own).
+sandbox-pull:
+    grep -oE '[a-z]+:[0-9.]+-alpine@sha256:[0-9a-f]{64}' internal/sandbox/docker/docker.go | xargs -n1 docker pull
+
+# The sandbox contract against a real docker daemon (not in the gate: it needs the images).
+test-docker: sandbox-pull
+    go test -race -count=1 -tags docker ./internal/sandbox/docker ./cmd/agentrelay
+
 # The same tests as JSON: the jackstay scope x-go reads and counts them.
 test-json:
     go test -race -count=1 -json ./...
@@ -36,8 +44,8 @@ test-json:
 check:
     test -z "$(gofmt -l .)" || { gofmt -l .; echo 'FAILED: gofmt'; exit 1; }
     go mod tidy -diff || { echo 'FAILED: go mod tidy'; exit 1; }
-    go vet -tags aws ./...
-    go run {{golangci}} run --build-tags aws ./...
+    go vet -tags aws,docker ./...
+    go run {{golangci}} run --build-tags aws,docker ./...
 
 # Known vulnerabilities in called code, and gosec at high severity.
 security:
