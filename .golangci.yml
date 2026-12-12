@@ -1,0 +1,55 @@
+# golangci-lint v2. A linter is turned off only with a reason in the comment next to it.
+version: "2"
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - revive
+    - gosec
+    - errorlint # errors.Is / errors.As, never == or a type assertion on a wrapped error
+    - bodyclose
+    - noctx
+    - sloglint
+    - usetesting
+    - varnamelen # names say what they hold; tests are exempt (below)
+  settings:
+    errcheck:
+      exclude-functions:
+        - fmt.Fprintf # writes to standard output and error: nothing to do if they fail
+        - fmt.Fprintln
+        - fmt.Fprint
+        - io.WriteString
+    revive:
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: indent-error-flow
+        - name: package-comments
+    sloglint:
+      context: scope
+    varnamelen:
+      min-name-length: 3
+      max-distance: 1
+      check-receiver: false
+      check-return: true
+      check-type-param: true
+      ignore-names: [ok, id, tt]
+      ignore-decls:
+        - w http.ResponseWriter
+        - r *http.Request
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [errcheck, gosec, varnamelen]
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/zima-oss/agentrelay

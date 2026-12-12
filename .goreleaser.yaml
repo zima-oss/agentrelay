@@ -1,0 +1,31 @@
+# GoReleaser v2: binaries for linux and darwin on amd64 and arm64, from an annotated v* tag on main.
+# just release-check validates this file; just release-snapshot builds without publishing.
+version: 2
+
+project_name: agentrelay
+
+builds:
+  - id: agentrelay
+    main: ./cmd/agentrelay
+    binary: agentrelay
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  disable: true
+
+release:
+  draft: false

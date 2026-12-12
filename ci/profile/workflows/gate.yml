@@ -1,0 +1,79 @@
+name: gate
+
+# The gate: one job whose check is named `gate`, the check the main ruleset requires.
+# It runs every jackstay test scope marked for Linux (`jst test ci`): lint, the race-detector tests
+# (counted), govulncheck and gosec. GitHub-owned actions only, each pinned to a commit SHA; just and
+# jackstay are release downloads checked against the SHA-256 pinned in the profile.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  JACKSTAY_VERSION: "@@jackstay_version@@"
+  JUST_VERSION: "@@just_version@@"
+  JUST_SHA256: "@@just_linux_amd64_sha256@@"
+  JACKSTAY_PINNED_VERSION: "@@jackstay_pinned_version@@"
+  JACKSTAY_SHA256: "@@jackstay_linux_amd64_sha256@@"
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go from go.mod's toolchain line
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Download just
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/just"
+          cd "$RUNNER_TEMP/just"
+          archive="just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          gh release download "$JUST_VERSION" -R casey/just -p "$archive"
+          echo "$JUST_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" just
+          echo "$RUNNER_TEMP/just" >> "$GITHUB_PATH"
+      - name: Download jackstay
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/jackstay"
+          cd "$RUNNER_TEMP/jackstay"
+          if [ "$JACKSTAY_VERSION" != "$JACKSTAY_PINNED_VERSION" ]; then
+            echo "jackstay $JACKSTAY_VERSION is not the pinned and checked version ($JACKSTAY_PINNED_VERSION): move both together" >&2
+            exit 1
+          fi
+          archive="jackstay_${JACKSTAY_VERSION#v}_linux_amd64.tar.gz"
+          gh release download "$JACKSTAY_VERSION" -R @@jackstay_repository@@ -p "$archive" -p checksums.txt
+          echo "$JACKSTAY_SHA256  $archive" | sha256sum --check
+          sha256sum --check --ignore-missing checksums.txt
+          tar -xzf "$archive"
+          echo "$RUNNER_TEMP/jackstay" >> "$GITHUB_PATH"
+      - name: Git identity for tests that commit
+        run: |
+          git config --global user.name gate
+          git config --global user.email gate@example.invalid
+          git config --global init.defaultBranch main
+      - name: Every Linux scope, counted
+        run: jst test ci

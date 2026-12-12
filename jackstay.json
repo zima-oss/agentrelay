@@ -1,0 +1,123 @@
+{
+  "$schema": "https://raw.githubusercontent.com/zima-oss/jackstay/v0.6.3/schemas/jackstay.schema.json",
+  "jackstay_schema": 3,
+  "project": "agentrelay",
+  "review": {
+    "use": [
+      "claude-code"
+    ]
+  },
+  "chat": {
+    "enabled": false
+  },
+  "land": {
+    "host": "github",
+    "autonomy": "merge-when-green",
+    "method": "squash",
+    "checks": [],
+    "human_paths": [
+      ".claude/settings.json"
+    ]
+  },
+  "adopt": {
+    "pin": "v0.6.3",
+    "profile": "ci/jackstay-profile.json"
+  },
+  "procs": {
+    "default_minutes": 30,
+    "max_minutes": 240
+  },
+  "receipts": {
+    "env": [
+      "JACKSTAY_*",
+      "GO*"
+    ],
+    "exclude": [
+      ".claude/**",
+      ".omc/**",
+      ".idea/**",
+      "bin/**",
+      "dist/**"
+    ],
+    "inputs": [
+      "."
+    ],
+    "toolchain": [
+      [
+        "git",
+        "--version"
+      ],
+      [
+        "go",
+        "version"
+      ]
+    ]
+  },
+  "test": {
+    "judge": "steps",
+    "scopes": {
+      "gate": {
+        "deps": [
+          "x-check",
+          "x-go",
+          "x-sec",
+          "x-fuzz"
+        ],
+        "when": "before every commit that changes code: what CI's check gate runs"
+      },
+      "x-check": {
+        "ci": [
+          "linux"
+        ],
+        "judge": "exit",
+        "kind": "check",
+        "run": [
+          "just",
+          "check"
+        ],
+        "when": "with x-go: gofmt, go mod tidy, go vet, golangci-lint; no test"
+      },
+      "x-go": {
+        "ci": [
+          "linux"
+        ],
+        "judge": "go-json",
+        "run": [
+          "just",
+          "test-json"
+        ],
+        "when": "after any change to Go code or go.mod: every test, once, with the race detector"
+      },
+      "x-sec": {
+        "cache": false,
+        "ci": [
+          "linux"
+        ],
+        "judge": "exit",
+        "kind": "check",
+        "run": [
+          "just",
+          "security"
+        ],
+        "when": "before a release and in CI: govulncheck and gosec; no test"
+      },
+      "x-fuzz": {
+        "run": [
+          "just",
+          "fuzz",
+          "FuzzDecode",
+          "./internal/task",
+          "20s"
+        ],
+        "judge": "exit",
+        "kind": "check",
+        "timeout": 300,
+        "ci": [
+          "linux"
+        ],
+        "when": "after a change to internal/task's event encoding: 20 s of fuzzing the decoder"
+      }
+    },
+    "timeout": 1800
+  }
+}

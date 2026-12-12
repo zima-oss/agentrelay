@@ -1,0 +1,70 @@
+# agentrelay recipes. The gate is `jst test gate`; CI's check `gate` runs `jst test ci`.
+# Tools run pinned with `go run`, never @latest; move a pin by hand, checked at its source.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+export GOCACHE := env("GOCACHE", home_directory() / ".cache/go-build")
+export GOLANGCI_LINT_CACHE := env("GOLANGCI_LINT_CACHE", home_directory() / ".cache/golangci-lint")
+
+golangci := "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0"
+govulncheck := "golang.org/x/vuln/cmd/govulncheck@v1.11.0"
+gosec := "github.com/securego/gosec/v2/cmd/gosec@v2.30.0"
+goreleaser := "github.com/goreleaser/goreleaser/v2@v2.20.6"
+
+# List the recipes.
+default:
+    @just --list --unsorted
+
+# Build the binary into bin/, with the version from git.
+build:
+    go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o bin/agentrelay ./cmd/agentrelay
+
+# Run the server locally (text logs; debug level shows MCP methods); events in data/events.jsonl.
+run *args:
+    AGENTRELAY_LOG_FORMAT=text AGENTRELAY_LOG_LEVEL=debug go run ./cmd/agentrelay {{args}}
+
+# Every test, with the race detector. Tests that need AWS carry the aws build tag and run by hand,
+# never here.
+test:
+    go test -race -count=1 ./...
+
+# The same tests as JSON: the jackstay scope x-go reads and counts them.
+test-json:
+    go test -race -count=1 -json ./...
+
+# Formatting, module tidiness, vet and golangci-lint; no tests.
+check:
+    test -z "$(gofmt -l .)" || { gofmt -l .; echo 'FAILED: gofmt'; exit 1; }
+    go mod tidy -diff || { echo 'FAILED: go mod tidy'; exit 1; }
+    go vet -tags aws ./...
+    go run {{golangci}} run --build-tags aws ./...
+
+# Known vulnerabilities in called code, and gosec at high severity.
+security:
+    go run {{govulncheck}} ./...
+    go run {{gosec}} -quiet -severity high -confidence medium -exclude-dir=.claude ./...
+
+# Fuzz one target for a while: just fuzz FuzzLoad ./internal/config 30s
+fuzz target package time="30s":
+    go test -run '^$' -fuzz '^{{target}}$' -fuzztime {{time}} {{package}}
+
+# Check the GoReleaser configuration.
+release-check:
+    go run {{goreleaser}} check
+
+# Build every release archive into dist/ without publishing.
+release-snapshot:
+    go run {{goreleaser}} release --snapshot --clean
+
+# Replay benchmark with a CPU profile; opens pprof in the browser.
+bench:
+    go test ./internal/task -run='^$' -bench=Replay -benchmem -cpuprofile=cpu.prof
+    go tool pprof -http=:0 cpu.prof
+
+# Register the local server with Claude Code (user scope).
+mcp-add:
+    claude mcp add --transport http agentrelay http://127.0.0.1:8080/mcp
+
+# The gate, as CI runs it: lint, tests, security.
+gate:
+    jst test gate

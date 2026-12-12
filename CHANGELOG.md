@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes are written here. The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## Unreleased
+
+### Added
+
+- Event-sourced tasks with idempotent submit (derived task ids, request hash), optimistic locking
+  and replay; an in-memory and a JSONL file event store with one contract test suite.
+- The relay: tool calls run in parallel with a bound, duplicate submits share one run, interrupted
+  calls resume on the next submit, graceful shutdown leaves them open.
+- HTTP API: `POST /v1/tasks`, `GET /v1/tasks/{id}`, `GET /v1/tasks/{id}/events`, `GET /healthz`.
+- MCP server over stateless Streamable HTTP at `/mcp` (official Go SDK): `list_relay_tools`,
+  `submit_task`, `get_task`, `get_task_events`.
+- Tooling: jackstay (`jst test gate`, CI check `gate`, profile in `ci/profile/`), golangci-lint,
+  govulncheck, gosec, GoReleaser config.
+- Host allow-list and cross-origin protection in front of every route (`internal/httpserver`):
+  an unknown `Host` gets 421 (DNS rebinding), a browser's cross-site write gets 403;
+  `AGENTRELAY_ALLOWED_HOSTS` adds host names.
+
+### Changed
+
+- Build tag for tests that need AWS is `aws` (was `integration`); `just test` passes no tag,
+  `just check` vets and lints with it.
+- The graceful-shutdown test waits for the task to exist instead of sleeping.
+- CI's `gate` checks the jackstay archive against a pinned SHA-256; setup-go v7.1.0.

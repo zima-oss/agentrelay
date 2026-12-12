@@ -1,0 +1,12 @@
+/data/
+/bin/
+*.test
+*.prof
+.omc/
+.claude/.cc-writes/
+.claude/settings.local.json
+/dist/
+cpu.prof
+/.claude/settings.json
+/.notes/
+/CLAUDE.local.md

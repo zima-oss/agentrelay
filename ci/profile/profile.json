@@ -1,0 +1,148 @@
+{
+  "jackstay_profile": 1,
+  "name": "agentrelay",
+  "about": "agentrelay gate: just recipes, counted race-detector tests, lint and vulnerability checks, and a CI check named gate",
+  "files": {
+    "required": [
+      {
+        "path": "justfile",
+        "why": "the recipes the test scopes run"
+      },
+      {
+        "path": "go.mod",
+        "why": "a Go module at the repository root"
+      },
+      {
+        "path": ".golangci.yml",
+        "why": "the linters (just check)"
+      },
+      {
+        "path": "SECURITY.md",
+        "why": "where a vulnerability is reported"
+      },
+      {
+        "path": "CHANGELOG.md",
+        "why": "what changed, for people"
+      }
+    ],
+    "forbidden": [
+      {
+        "path": "Makefile",
+        "why": "one runner per project",
+        "instead": "the same recipes in the justfile"
+      },
+      {
+        "path": ".github/dependabot.yml",
+        "why": "upgrades are moved by hand, each checked at its source; the organisation's security updates stay on",
+        "instead": "move pins by hand (justfile, go.mod, workflow SHAs)"
+      }
+    ]
+  },
+  "scopes": {
+    "required": [
+      "gate"
+    ],
+    "run_with": [
+      "just"
+    ]
+  },
+  "jackstay_json": {
+    "defaults": {
+      "receipts": {
+        "inputs": [
+          "."
+        ],
+        "exclude": [
+          ".claude/**",
+          ".omc/**",
+          ".idea/**",
+          "bin/**",
+          "dist/**"
+        ],
+        "toolchain": [
+          [
+            "git",
+            "--version"
+          ],
+          [
+            "go",
+            "version"
+          ]
+        ],
+        "env": [
+          "JACKSTAY_*",
+          "GO*"
+        ]
+      },
+      "test": {
+        "judge": "steps",
+        "timeout": 1800,
+        "scopes": {
+          "x-go": {
+            "run": [
+              "just",
+              "test-json"
+            ],
+            "when": "after any change to Go code or go.mod: every test, once, with the race detector",
+            "judge": "go-json",
+            "ci": [
+              "linux"
+            ]
+          },
+          "x-check": {
+            "run": [
+              "just",
+              "check"
+            ],
+            "when": "with x-go: gofmt, go mod tidy, go vet, golangci-lint; no test",
+            "judge": "exit",
+            "kind": "check",
+            "ci": [
+              "linux"
+            ]
+          },
+          "x-sec": {
+            "run": [
+              "just",
+              "security"
+            ],
+            "when": "before a release and in CI: govulncheck and gosec; no test",
+            "judge": "exit",
+            "kind": "check",
+            "cache": false,
+            "ci": [
+              "linux"
+            ]
+          },
+          "gate": {
+            "deps": [
+              "x-check",
+              "x-go",
+              "x-sec"
+            ]
+          }
+        }
+      },
+      "procs": {
+        "default_minutes": 30,
+        "max_minutes": 240
+      }
+    }
+  },
+  "workflows": {
+    "gate": {
+      "file": "workflows/gate.yml"
+    }
+  },
+  "values": {
+    "just_version": "1.59.0",
+    "just_linux_amd64_sha256": "409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e",
+    "jackstay_pinned_version": "v0.6.3",
+    "jackstay_linux_amd64_sha256": "07e55cd54512c5a727592598294c83ebfd8bd9671f0663f4b53d692bc440c258"
+  },
+  "agents": {
+    "rules": [
+      "The CI check `gate` runs `jst test ci`; `jst test gate` runs the same scopes locally and is what a pull request needs."
+    ]
+  }
+}

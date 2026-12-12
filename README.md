@@ -1,0 +1,140 @@
+# agentrelay
+
+A Go service that runs tool calls for AI agents as durable tasks.
+
+An agent (Claude Code, or anything that speaks MCP or HTTP) submits a task:
+a batch of tool calls. agentrelay runs the calls in parallel, records every
+step as an event, and can rebuild the task's state from those events at any
+time: after a restart, after a crash in the middle of a run, or on another
+machine.
+
+Status: experimental; runs locally.
+
+```
+agent ──MCP (Streamable HTTP)──┐
+                               ├─> relay ──errgroup──> tools (sha256, text_stats, sleep, fail)
+client ──HTTP /v1/tasks────────┘     │
+                                     └──append──> event store (JSONL file now, DynamoDB next)
+```
+
+## Quick start
+
+Needs Go 1.26+.
+
+```bash
+go run ./cmd/agentrelay
+```
+
+The server listens on `127.0.0.1:8080` and keeps events in `data/events.jsonl`.
+
+Submit a task over HTTP:
+
+```bash
+curl -s -X POST localhost:8080/v1/tasks \
+  -H 'Idempotency-Key: demo-1' \
+  -d '{"calls":[{"tool":"sha256","args":{"text":"hi"}},{"tool":"sleep","args":{"ms":300}},{"tool":"text_stats","args":{"text":"hello world"}}]}'
+```
+
+Read it back, then stop the server (Ctrl-C), start it again and read it once more:
+the answer is the same, rebuilt from the event log.
+
+```bash
+curl -s localhost:8080/v1/tasks/<id>
+curl -s localhost:8080/v1/tasks/<id>/events
+```
+
+### Connect Claude Code
+
+```bash
+claude mcp add --transport http agentrelay http://127.0.0.1:8080/mcp
+```
+
+Then ask Claude Code to use agentrelay, for example: "submit one task that hashes
+'abc' and counts the words in 'hello world'". It gets four MCP tools:
+
+| MCP tool | What it does |
+|---|---|
+| `list_relay_tools` | tools a task can call, with argument shapes |
+| `submit_task` | create a task of 1–32 calls and run them in parallel |
+| `get_task` | task state, rebuilt from events |
+| `get_task_events` | raw event history |
+
+## HTTP API
+
+| Method and path | Result |
+|---|---|
+| `POST /v1/tasks` | `201` new task, `200` same `Idempotency-Key` seen before, `400` bad request, `422` key reused with a different body |
+| `GET /v1/tasks/{id}` | task state |
+| `GET /v1/tasks/{id}/events` | event history |
+| `GET /healthz` | liveness |
+| `POST /mcp` | MCP, stateless Streamable HTTP |
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENTRELAY_ADDR` | `127.0.0.1:8080` | listen address |
+| `AGENTRELAY_DATA_FILE` | `data/events.jsonl` | event log; `memory` keeps nothing on disk |
+| `AGENTRELAY_MAX_PARALLEL` | `4` | tool calls of one task at once (1–64) |
+| `AGENTRELAY_TASK_TIMEOUT` | `30s` | limit for one task run |
+| `AGENTRELAY_SHUTDOWN_TIMEOUT` | `10s` | grace period on SIGTERM |
+| `AGENTRELAY_LOG_LEVEL` | `info` | `debug` also logs each MCP method |
+| `AGENTRELAY_LOG_FORMAT` | `json` | `json` or `text` |
+| `AGENTRELAY_ALLOWED_HOSTS` | (none) | more host names clients use, comma-separated; localhost, the listen host and IP addresses are always accepted, any other `Host` gets 421 |
+
+## How it works
+
+- **Event sourcing.** A task has no "status" column. Its history is a stream of
+  events (`TaskCreated`, `ToolCallStarted`, `ToolCallFinished`, `TaskCompleted`,
+  `TaskFailed`) and the state is a fold over them (`internal/task`).
+- **Optimistic locking.** Every append names the version it expects. A stale
+  writer gets `ErrConflict` and nothing is written (`internal/eventstore`).
+- **Idempotency.** The task id is derived from the `Idempotency-Key`, so
+  "create once" is "append the first event to an empty stream", which the
+  store checks atomically. The same key with a different body is rejected.
+- **Parallel calls.** `errgroup` with `SetLimit` runs the calls; one mutex
+  serializes the appends of a task; `singleflight` makes duplicate submits
+  share one run (`internal/relay`).
+- **Resume.** A call that started but never finished is run again on the next
+  submit with the same key, so tools must tolerate being run twice.
+- **Graceful shutdown.** SIGTERM stops new connections, waits for in-flight
+  requests and task runs, then closes the store (`cmd/agentrelay`).
+
+Design decisions and their trade-offs: [docs/adr](docs/adr).
+
+## Development
+
+Tests run through [jackstay](https://github.com/zima-oss/jackstay): `jackstay.json` declares the
+scopes, and CI's `gate` job runs `jst test ci`.
+
+```bash
+jst test gate                                                    # every commit: what CI runs
+just test                                                        # the tests alone
+just check                                                       # gofmt, tidy, vet, golangci-lint
+just security                                                    # govulncheck, gosec
+go test ./internal/task -run='^$' -fuzz=FuzzDecode -fuzztime=30s # fuzz the event decoder
+go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchmark
+```
+
+## Roadmap
+
+Ideas, not promises:
+
+- Sandbox: run code in Docker without network (`run_code` over MCP).
+- Async tasks: a queue and a worker; a restart resumes open tasks.
+- Traces: OpenTelemetry, Jaeger locally.
+- The agent writes the code: an LLM port with a fake and one real model.
+- AWS data: DynamoDB event store, SQS queue, Terraform.
+- AWS compute: Lambda serving MCP, sandbox runs on Fargate `RunTask`, traces in X-Ray.
+- Release binaries with GoReleaser.
+- PostgreSQL event store.
+- An A2A server over the same task model.
+- Docker Compose with emulators (DynamoDB Local, an SQS emulator) for the AWS adapters.
+- A local model server (for example Ollama) as an LLM adapter; Amazon Bedrock if the first real
+  model is the Anthropic API.
+- microVM sandboxes (Firecracker, gVisor) instead of plain containers.
+- A Python eval harness in CI; a load test and the cost per 1000 tasks.
+
+## License
+
+MIT
