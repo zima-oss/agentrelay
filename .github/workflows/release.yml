@@ -1,0 +1,106 @@
+name: release
+
+# agentrelay's release: a pushed annotated v* tag on main is built by GoReleaser (.goreleaser.yaml)
+# and published to this repository's GitHub Releases. The job runs in the `release` environment
+# (v* tags only, a maintainer approves). It checks the tag, checks that gate.yml already passed on the
+# tagged commit (the same tests do not run twice on one commit), lets GoReleaser build without
+# publishing, attests the archives, and then creates the release itself with the notes from the
+# tag's section of CHANGELOG.md. A tag that already has a release is refused: never redone.
+# GitHub-owned actions only, pinned to a commit SHA; GoReleaser runs with `go run` at a pinned version.
+
+on:
+  push:
+    tags: ['v*']
+
+# One release of a tag at a time, never cancelled half-way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+
+jobs:
+  release:
+    # Releases are published from the public repository only.
+    if: github.repository == 'zima-oss/agentrelay'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+      REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Check out (every branch and tag, for the checks)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is annotated, the commit checked out, on main, and in CHANGELOG.md
+        run: |
+          [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] \
+            || { echo "::error::$TAG is not an annotated tag (git tag -a)"; exit 1; }
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          [ "$commit" = "$(git rev-parse HEAD)" ] \
+            || { echo "::error::$TAG ($commit) is not the commit checked out"; exit 1; }
+          git merge-base --is-ancestor "$commit" origin/main \
+            || { echo "::error::$TAG ($commit) is not a commit on main"; exit 1; }
+          grep -q "^## \[${TAG#v}\] - " CHANGELOG.md \
+            || { echo "::error::CHANGELOG.md has no section '## [${TAG#v}] - <date>'"; exit 1; }
+      - name: gate.yml passed on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A push run on main, or a manual run on main or this tag.
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          passed=$(gh api --paginate "repos/$REPOSITORY/actions/workflows/gate.yml/runs?head_sha=$commit&status=success&per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$commit\" and (
+                (.event == \"push\" and .head_branch == \"main\") or
+                (.event == \"workflow_dispatch\" and (.head_branch == \"main\" or .head_branch == \"$TAG\"))))] | length" \
+            | awk '{ total += $1 } END { print total + 0 }')
+          [ "$passed" -gt 0 ] || {
+            echo "::error::gate.yml has no successful run on $commit; start one with \`gh workflow run gate.yml --repo $REPOSITORY --ref $TAG\`, then rerun this workflow once it passes"
+            exit 1
+          }
+          echo "gate.yml passed on $commit"
+      - name: Go from go.mod's toolchain line
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: GoReleaser builds the archives; it publishes nothing
+        env:
+          # The tag checked above, even when another tag names the same commit.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+        run: go run github.com/goreleaser/goreleaser/v2@v2.20.6 release --clean --skip=publish,announce
+      - name: Attest the archives before publication
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/agentrelay_*.tar.gz
+            dist/agentrelay_*.zip
+      - name: Publish the release with the notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$TAG already has a release: a release is never redone"
+            exit 1
+          fi
+          # The tag's section: from its heading to the next version heading or link list.
+          awk -v version="${TAG#v}" '
+            index($0, "## [" version "]") == 1 { on = 1; next }
+            on && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ] || { echo "::error::empty release notes"; exit 1; }
+          gh release create "$TAG" --repo "$REPOSITORY" --verify-tag --title "agentrelay $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            dist/agentrelay_*.tar.gz dist/agentrelay_*.zip dist/checksums.txt

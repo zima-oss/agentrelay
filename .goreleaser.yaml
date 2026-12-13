@@ -1,8 +1,17 @@
-# GoReleaser v2: binaries for linux and darwin on amd64 and arm64, from an annotated v* tag on main.
-# just release-check validates this file; just release-snapshot builds without publishing.
+# GoReleaser v2: agentrelay binaries for linux, darwin and windows on amd64 and arm64.
+# .github/workflows/release.yml runs it on an annotated v* tag on main, with --skip=publish: the
+# workflow attests the archives and publishes the release itself. `just release-check` validates
+# this file; `just release-snapshot` builds every archive into dist/ without a tag.
 version: 2
 
 project_name: agentrelay
+
+before:
+  hooks:
+    # The license files of the third-party modules compiled in (MIT, BSD and Apache-2.0 ask that
+    # they go with the binary), into build/licenses, archived as licenses/<module>/.
+    - rm -rf build/licenses
+    - bash scripts/third-party-licenses.sh build/licenses
 
 builds:
   - id: agentrelay
@@ -14,18 +23,32 @@ builds:
       - -trimpath
     ldflags:
       - -s -w -X main.version={{ .Version }}
-    goos: [linux, darwin]
+    goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
 
 archives:
-  - formats: [tar.gz]
+  - id: agentrelay
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - src: build/licenses/**/*
+        dst: licenses
 
 checksum:
   name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
 
 changelog:
   disable: true
 
 release:
-  draft: false
+  # The release workflow publishes, after the attestation (.github/workflows/release.yml).
+  disable: true

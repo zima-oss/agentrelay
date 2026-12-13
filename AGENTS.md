@@ -43,6 +43,7 @@ just image-mirror     # pinned sandbox images into the project's ECR (by hand, a
 just test-aws-sandbox # sandbox contract on real Fargate (by hand; needs sandbox_enabled=true)
 just release-check    # goreleaser check
 just release-snapshot # every release archive into dist/, nothing published
+just publish-check    # gitleaks over the whole history (needs gitleaks installed)
 ```
 
 Tests run through [jackstay](https://github.com/zima-oss/jackstay): `jackstay.json` declares the

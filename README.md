@@ -1,30 +1,65 @@
 # agentrelay
 
-A Go service that runs tool calls for AI agents as durable tasks.
+An experimental Go service exploring durable tool execution for AI agents: tool calls run as
+event-sourced tasks that survive restarts, untrusted code runs in a throwaway sandbox, and the
+same binary runs on a laptop and on AWS.
 
-An agent (Claude Code, or anything that speaks MCP or HTTP) submits a task:
-a batch of tool calls. agentrelay runs the calls in parallel, records every
-step as an event, and can rebuild the task's state from those events at any
-time: after a restart, after a crash in the middle of a run, or on another
-machine.
+An agent (Claude Code, or anything that speaks MCP or HTTP) submits a task: a batch of tool calls.
+agentrelay records every step as an event, runs the calls in parallel, and can rebuild the task
+from its events at any time: after a restart, after a crash in the middle of a run, or on another
+machine. One of the tools, `run_code`, runs Python or Node code in a sandbox; another, `solve`,
+lets Claude write that code and fix it until it runs. Every request is one trace.
 
-Status: experimental. Runs locally; the same binary is ready for AWS (Lambda behind a Function URL, run_code on Fargate, traces in X-Ray), with the Terraform written but not yet applied.
+## Why
+
+Agent tool calls are usually fire-and-forget: if the process dies half-way, the work and its
+history are gone, a retry may run a side effect twice, and nobody can say afterwards what
+happened. agentrelay tries the opposite set of defaults on a small scale:
+
+- **Durable.** A task is its event log. State is rebuilt from it, so a restart resumes the task
+  instead of losing it.
+- **Idempotent.** A client key maps to one task; a retried submit returns the same task.
+- **Contained.** Code an agent wrote runs in a fresh container with no network, no
+  credentials and hard limits.
+- **Observable.** One trace per request, from the MCP call to the sandbox run, locally in Jaeger
+  and on AWS in X-Ray.
+- **Portable.** Storage, queue, sandbox and model are ports with contract suites; the local
+  adapters and the AWS adapters pass the same tests.
+
+## Architecture
 
 ```
 agent ──MCP (Streamable HTTP)──┐
-                               ├─> relay ──queue──> worker ──errgroup──> tools (sha256, text_stats, sleep, fail, run_code)
-client ──HTTP /v1/tasks────────┘     │                       └─> sandbox: docker run --network none
+                               ├─> relay ──queue──> worker ──> tools (sha256, text_stats, sleep, fail, run_code, solve)
+client ──HTTP /v1/tasks────────┘     │                          └─> sandbox: Docker locally, Fargate on AWS
                                      └──append──> event store (JSONL file or DynamoDB; queue in-process or SQS)
 ```
 
-## Quick start
+| | Locally | On AWS |
+|---|---|---|
+| Entry point | HTTP server on `127.0.0.1:8080` | Lambda behind a Function URL, bearer token |
+| Event store | JSONL file (`data/events.jsonl`) | DynamoDB, on demand |
+| Queue and workers | in-process, goroutines | SQS, a worker Lambda |
+| Sandbox | Docker | one Fargate task per run, no internet route |
+| Traces | OTLP to Jaeger | OTLP signed with SigV4 to X-Ray |
+| Secrets | environment | one Secrets Manager secret |
 
-Needs Go 1.27+. `run_code` also needs Docker (Docker Desktop on macOS and Windows, Docker
-Engine on Linux) and the two pinned images, pulled once with `just sandbox-pull`.
+## Quick start (local)
+
+Download the archive for your system from the
+[releases](https://github.com/zima-oss/agentrelay/releases) (Linux, macOS and Windows on amd64
+and arm64), or build it with Go 1.27+:
 
 ```bash
-go run ./cmd/agentrelay
+go install github.com/zima-oss/agentrelay/cmd/agentrelay@latest
+agentrelay
 ```
+
+The macOS binaries are not signed: if macOS refuses to start one, run
+`xattr -d com.apple.quarantine ./agentrelay` once, or use `go install`. From a checkout,
+`go run ./cmd/agentrelay` does the same. `run_code` also needs Docker (Docker Desktop on macOS
+and Windows, Docker Engine on Linux) and the two pinned images, pulled once with
+`just sandbox-pull` (or `docker pull` of the two digests in `internal/sandbox/docker/docker.go`).
 
 The server listens on `127.0.0.1:8080` and keeps events in `data/events.jsonl`.
 
@@ -44,7 +79,7 @@ curl -s localhost:8080/v1/tasks/<id>
 curl -s localhost:8080/v1/tasks/<id>/events
 ```
 
-### Connect Claude Code
+## With Claude Code (MCP)
 
 ```bash
 claude mcp add --transport http agentrelay http://127.0.0.1:8080/mcp
@@ -61,6 +96,7 @@ these MCP tools:
 | `get_task` | task state, rebuilt from events; `wait_s` (up to 25) waits for the end |
 | `get_task_events` | raw event history |
 | `run_code` | run one Python or Node snippet in the sandbox; recorded as a one-call task |
+| `solve` | a task in plain words: Claude writes the code and runs it (needs `ANTHROPIC_API_KEY`) |
 
 ### Solve: a model writes and runs the code
 
@@ -86,17 +122,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 just run
 Every request is one trace: `POST /mcp` → `mcp tools/call run_code` → `task.submit` →
 `task.run` → `tool run_code` → `sandbox.run`. The worker continues the submitter's trace from the
 `traceparent` stored in `TaskCreated`, so a task resumed after a restart joins the same trace.
-Without an endpoint tracing is off. On AWS the traces endpoint is X-Ray's own OTLP endpoint
-(`https://xray.us-east-1.amazonaws.com/v1/traces`); requests are signed with SigV4 and the spans
-land in the log group `AGENTRELAY_XRAY_LOG_GROUP`.
-
-### On AWS
-
-Terraform in `infra/terraform` makes two Lambda functions from one binary: `http`, behind a public
-Function URL with a bearer token, and `worker`, fed by the SQS queue. `run_code` runs as one
-Fargate task per run in a VPC with no way out but the VPC endpoints for ECR and Logs. Idle it costs
-the secret's $0.40 a month; the endpoints the sandbox needs cost $0.03 an hour and are on only while
-`sandbox_enabled = true`. The design and its limits are in ADR 0012.
+Without an endpoint tracing is off.
 
 ### The sandbox
 
@@ -105,6 +131,60 @@ root file system with a 16 MB `/tmp`, user `nobody`, no capabilities, 256 MB mem
 64 processes, 1–20 s timeout (default 10), 64 KiB of output per stream. Images are pinned by
 digest: `python:3.14-alpine` and `node:24-alpine`. A non-zero exit code or a timeout is the
 code's result; the task fails only when the code could not run.
+
+## On AWS
+
+**Status: the Terraform validates (`just tf-check`) and every AWS adapter passes its contract
+suite against offline fakes; the stack has not yet been applied to a real account.** The
+by-hand suites (`just test-aws`, `just test-aws-sandbox`) are the acceptance check after an apply.
+
+`infra/terraform` (us-east-1, every resource tagged `project=agentrelay`) makes two Lambda
+functions from the same binary: `http` behind a public Function URL that wants a bearer token, and
+`worker` fed by the SQS queue. Events go to an on-demand DynamoDB table; the API key and the token
+live in one Secrets Manager secret; spans go to X-Ray's OTLP endpoint, signed with SigV4.
+`run_code` runs as one Fargate task per run in a VPC with no internet route: the only ways out
+are the VPC endpoints for ECR, CloudWatch Logs and the S3 bucket of the image layers, and the
+task has no IAM role.
+
+What it costs (us-east-1 list prices):
+
+| What | Cost |
+|---|---|
+| Idle: the secret ($0.40) and the sandbox images in ECR (about $0.01) | about **$0.41 a month** |
+| Lambda, DynamoDB on demand, SQS, the Function URL | free tier, then per request |
+| The sandbox's interface endpoints, only while `sandbox_enabled = true` | **$0.03 an hour** (three endpoints at $0.01) |
+| One `run_code` on Fargate (0.25 vCPU, 0.5 GB, ARM, about 30 s) | about $0.0002 |
+
+The constraints the stack is built to (ADR 0006): Terraform only, one region, no NAT gateway, no
+load balancer, no always-on container, logs kept 7 days, no long-lived access keys (`aws login`
+for people, IAM roles for the functions), and an optional monthly budget alert (`budget_email`).
+
+After `aws login` with `AWS_PROFILE` set to your profile:
+
+```bash
+just tf-plan                      # builds the Lambda zip, plans; read the plan
+just tf-apply
+
+# The secret: your Claude API key and a fresh token (typed, not in shell history).
+read -rs ANTHROPIC_API_KEY; TOKEN=$(openssl rand -hex 32); echo "token: $TOKEN"
+aws secretsmanager put-secret-value \
+  --secret-id "$(terraform -chdir=infra/terraform output -raw secret_arn)" \
+  --secret-string "$(K="$ANTHROPIC_API_KEY" T="$TOKEN" python3 -c 'import json,os; print(json.dumps({"anthropic_api_key": os.environ["K"], "auth_token": os.environ["T"]}))')"
+
+# Claude Code: the MCP endpoint with the token.
+claude mcp add --transport http agentrelay-aws \
+  "$(terraform -chdir=infra/terraform output -raw function_url)mcp" \
+  --header "Authorization: Bearer $TOKEN"
+
+# run_code on Fargate: endpoints on ($0.03/h from here), images in, contract, endpoints off.
+just tf-plan -var sandbox_enabled=true && just tf-apply
+just image-mirror
+just test-aws-sandbox
+just tf-plan && just tf-apply     # sandbox_enabled back to false
+```
+
+The design and its limits: [ADR 0011](docs/adr/0011-aws-data-plane-dynamodb-sqs.md) and
+[ADR 0012](docs/adr/0012-aws-compute-lambda-fargate.md).
 
 ## HTTP API
 
@@ -145,7 +225,7 @@ code's result; the task fails only when the code could not run.
 | `AGENTRELAY_ECS_CLUSTER`, `_TASK_PYTHON`, `_TASK_NODE`, `_SUBNETS`, `_SECURITY_GROUP`, `_LOG_GROUP` | (none) | the Fargate sandbox: cluster, task definitions, network, log group (Terraform outputs `sandbox_env`) |
 | `AGENTRELAY_XRAY_LOG_GROUP` | (none) | with an X-Ray traces endpoint: the log group the spans go to |
 
-## How it works
+## Design notes
 
 - **Event sourcing.** A task has no "status" column. Its history is a stream of
   events (`TaskCreated`, `ToolCallStarted`, `ToolCallFinished`, `TaskCompleted`,
@@ -170,40 +250,73 @@ code's result; the task fails only when the code could not run.
 - **Graceful shutdown.** SIGTERM stops new connections, waits for in-flight
   requests and task runs, then closes the store (`cmd/agentrelay`).
 
-Design decisions and their trade-offs: [docs/adr](docs/adr).
+Each decision, with what it costs, is an ADR in [docs/adr](docs/adr): event sourcing (0001),
+optimistic locking (0002), idempotency (0003), the JSONL store (0004), stateless MCP (0005),
+scope and constraints (0006), the Docker sandbox (0007), the queue port (0008), traces (0009),
+the LLM port and agent loop (0010), DynamoDB and SQS (0011), Lambda and Fargate (0012),
+releases (0013).
+
+## Status and limitations
+
+agentrelay is an experiment, not a product. What is and is not proven:
+
+- Locally, everything above runs and is covered by tests: the contract suites, restart and
+  resume tests, a fuzzed event decoder, a replay benchmark, and an end-to-end test against Docker
+  (`just test-docker`).
+- The AWS adapters (DynamoDB, SQS, Fargate, Secrets Manager, SigV4 export, the Lambda handlers)
+  pass their suites on fakes; the real-AWS suites run by hand and have not been run yet.
+- The Claude API adapter is tested against a fake HTTPS server; `just test-anthropic` runs it
+  against the real API by hand and has not been run yet.
+- A task resumed after a crash runs an interrupted tool call again: tools must tolerate being
+  run twice. The agent loop does not journal each model turn, so a resumed `solve` pays for its
+  model calls again.
+- One tenant: a single bearer token, no per-client quotas, no listing of tasks.
+- Containers, not microVMs: the sandbox relies on Docker's or Fargate's isolation.
 
 ## Development
 
-Tests run through [jackstay](https://github.com/zima-oss/jackstay): `jackstay.json` declares the
-scopes, and CI's `gate` job runs `jst test ci`.
+CI's required check `gate` runs on every pull request and every commit on `main`: gofmt,
+`go mod tidy`, vet, golangci-lint, builds for six platforms, `go test -race`, govulncheck, gosec
+and a 20 s fuzz. The scopes are declared in `jackstay.json` and run with
+[jackstay](https://github.com/zima-oss/jackstay) (`jst test gate`); each scope is a `just`
+recipe, so they also run without it. GitHub Actions are GitHub-owned and pinned to commit SHAs.
+
+A release is an annotated `v*` tag on `main`: `.github/workflows/release.yml` checks the tag and
+the gate, builds the archives with GoReleaser, attests them
+(`gh attestation verify <archive> -R zima-oss/agentrelay`) and publishes them with the notes from
+`CHANGELOG.md`.
 
 ```bash
-jst test gate                                                    # every commit: what CI runs
+jst test gate                                                    # what CI runs
 just test                                                        # the tests alone
 just check                                                       # gofmt, tidy, vet, golangci-lint
 just security                                                    # govulncheck, gosec
 just test-docker                                                 # sandbox contract + e2e against Docker
 just tf-check                                                    # terraform fmt, validate, tflint (no AWS account)
-just tf-plan && just tf-apply                                    # by hand, after `aws login` (creates resources)
 just test-aws                                                    # DynamoDB + SQS contracts against real AWS, by hand
 just cross                                                       # build + vet for windows, linux, darwin (in just check)
 go test ./internal/task -run='^$' -fuzz=FuzzDecode -fuzztime=30s # fuzz the event decoder
 go test ./internal/task -run='^$' -bench=Replay -benchmem        # replay benchmark
+just release-snapshot                                            # every release archive into dist/, nothing published
+just publish-check                                               # gitleaks over the whole history
 ```
+
+The code was written with AI assistance (Claude Code) under the rules in
+[AGENTS.md](AGENTS.md): every change passes the gate, every fix comes with the test that failed
+without it, and design decisions are recorded as ADRs.
 
 ## Roadmap
 
 Ideas, not promises:
 
-- Release binaries with GoReleaser.
-- PostgreSQL event store.
+- A PostgreSQL event store.
 - An A2A server over the same task model.
 - Docker Compose with emulators (DynamoDB Local, an SQS emulator) for the AWS adapters.
-- A local model server (for example Ollama) as an LLM adapter; Amazon Bedrock if the first real
-  model is the Anthropic API.
+- A local model server (for example Ollama) and Amazon Bedrock as LLM adapters.
 - microVM sandboxes (Firecracker, gVisor) instead of plain containers.
-- A Python eval harness in CI; a load test and the cost per 1000 tasks.
+- An eval harness for `solve` in CI; a load test and the cost per 1000 tasks.
 
 ## License
 
-MIT
+MIT. The release archives carry the license files of the third-party modules compiled in, under
+`licenses/`.

@@ -137,9 +137,15 @@ fuzz target package time="30s":
 release-check:
     go run {{goreleaser}} check
 
-# Build every release archive into dist/ without publishing.
+# Build every release archive into dist/ without publishing (with a v* tag on HEAD, or
+# GORELEASER_CURRENT_TAG=v0.1.0 when other tags confuse GoReleaser's guess).
 release-snapshot:
     go run {{goreleaser}} release --snapshot --clean
+
+# Secrets in every commit of the history, before a push (by hand; needs gitleaks 8.x installed).
+# Test fixtures that look like tokens carry a gitleaks:allow comment.
+publish-check:
+    gitleaks git --redact --no-banner .
 
 # Replay benchmark with a CPU profile; opens pprof in the browser.
 bench:

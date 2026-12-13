@@ -6,6 +6,7 @@
 .claude/.cc-writes/
 .claude/settings.local.json
 /dist/
+/build/
 cpu.prof
 
 # Terraform: providers and local state stay local; the lock file is committed.
@@ -14,6 +15,8 @@ cpu.prof
 *.tfstate.*
 *.tfplan
 crash.log
-/.claude/settings.json
+
+# Local notes, never committed.
 /.notes/
+/.claude/settings.json
 /CLAUDE.local.md
