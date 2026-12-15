@@ -6,6 +6,7 @@
 //	submit_task       create a task of N tool calls; returns at once, a worker runs them
 //	get_task          task state, rebuilt from its events; can wait for the end
 //	get_task_events   the raw event history
+//	list_tasks        tasks newest first, with a status filter and cursor pagination
 //	run_code          run one snippet in the sandbox, as a one-call task
 //	                  (only when the relay has the run_code tool)
 //	solve             a model writes and runs code until it has the answer,
@@ -41,7 +42,8 @@ const instructions = `agentrelay runs batches of tool calls as durable tasks.
 Call list_relay_tools to see what a task can run, then submit_task with all
 independent calls at once: they run in parallel and every step is recorded.
 submit_task returns at once with a pending task; get_task with wait_s waits
-for it to finish. run_code runs one snippet and waits for its output.
+for it to finish. list_tasks lists tasks newest first and can filter by status.
+run_code runs one snippet and waits for its output.
 Pass an idempotency_key when you may retry: the same key returns the same
 task instead of running the calls again.`
 
@@ -92,6 +94,12 @@ func NewServer(rel *relay.Relay, version string, log *slog.Logger, tracer trace.
 		Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 		OutputSchema: schemaFor[EventsOutput](anySchema),
 	}, hdl.events)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:         "list_tasks",
+		Description:  "List tasks, newest first. Optional status filter and cursor pagination with limit and cursor.",
+		Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+		OutputSchema: schemaFor[ListTasksOutput](anySchema),
+	}, hdl.list)
 	if rel.Tools().Has(tools.RunCodeName) {
 		mcp.AddTool(server, &mcp.Tool{
 			Name: "run_code",
@@ -291,6 +299,19 @@ type EventsOutput struct {
 	Events []EventView `json:"events"`
 }
 
+// ListTasksInput is the input of list_tasks.
+type ListTasksInput struct {
+	Status string `json:"status,omitempty" jsonschema:"optional task status filter: pending, running, completed or failed"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"how many tasks to return, 1 to 100; default 20"`
+	Cursor string `json:"cursor,omitempty" jsonschema:"next_cursor from the previous page; omit for the newest tasks"`
+}
+
+// ListTasksOutput is the result of list_tasks.
+type ListTasksOutput struct {
+	Tasks      []TaskView `json:"tasks"`
+	NextCursor string     `json:"next_cursor,omitempty"`
+}
+
 // RunCodeInput is the input of run_code.
 type RunCodeInput struct {
 	Language       string `json:"language" jsonschema:"python or node"`
@@ -440,6 +461,22 @@ func (h *handlers) events(ctx context.Context, _ *mcp.CallToolRequest, input Tas
 	out := EventsOutput{TaskID: input.TaskID, Events: make([]EventView, len(recs))}
 	for i, r := range recs {
 		out.Events[i] = EventView{Version: r.Version, Type: r.Type, Data: r.Data, RecordedAt: r.RecordedAt}
+	}
+	return nil, out, nil
+}
+
+func (h *handlers) list(ctx context.Context, _ *mcp.CallToolRequest, input ListTasksInput) (*mcp.CallToolResult, ListTasksOutput, error) {
+	result, err := h.relay.List(ctx, relay.ListRequest{
+		Limit:  input.Limit,
+		Cursor: input.Cursor,
+		Status: task.Status(input.Status),
+	})
+	if err != nil {
+		return nil, ListTasksOutput{}, h.clientError(ctx, err)
+	}
+	out := ListTasksOutput{Tasks: make([]TaskView, len(result.Tasks)), NextCursor: result.NextCursor}
+	for index, tsk := range result.Tasks {
+		out.Tasks[index] = view(tsk)
 	}
 	return nil, out, nil
 }

@@ -1,6 +1,7 @@
 // Package httpapi exposes the relay over plain HTTP + JSON.
 //
 //	POST /v1/tasks             create and run a task (header Idempotency-Key optional)
+//	GET  /v1/tasks             list tasks, newest first (limit, cursor, status)
 //	GET  /v1/tasks/{id}        current state, rebuilt from events
 //	GET  /v1/tasks/{id}/events raw event history
 //	GET  /healthz              liveness
@@ -9,8 +10,10 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/zima-oss/agentrelay/internal/eventstore"
@@ -33,6 +36,7 @@ type api struct {
 func Register(mux *http.ServeMux, rel *relay.Relay, log *slog.Logger) {
 	handlers := &api{relay: rel, log: log}
 	mux.HandleFunc("POST /v1/tasks", handlers.submit)
+	mux.HandleFunc("GET /v1/tasks", handlers.list)
 	mux.HandleFunc("GET /v1/tasks/{id}", handlers.get)
 	mux.HandleFunc("GET /v1/tasks/{id}/events", handlers.events)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -86,6 +90,25 @@ func (a *api) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string][]eventstore.Record{"events": recs})
+}
+
+func (a *api) list(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	req := relay.ListRequest{Cursor: query.Get("cursor"), Status: task.Status(query.Get("status"))}
+	if raw := query.Get("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			a.fail(w, r, fmt.Errorf("%w: limit must be a number, got %q", task.ErrInvalidRequest, raw))
+			return
+		}
+		req.Limit = limit
+	}
+	result, err := a.relay.List(r.Context(), req)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // fail maps domain errors to HTTP status codes. errors.Is walks the chain of

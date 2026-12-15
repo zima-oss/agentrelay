@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,16 @@ func connect(t *testing.T) *mcp.ClientSession {
 
 func connectTraced(t *testing.T, tracer trace.Tracer) *mcp.ClientSession {
 	t.Helper()
+	return connectWithOptions(t, tracer, nil)
+}
+
+func connectWithClock(t *testing.T, now func() time.Time) *mcp.ClientSession {
+	t.Helper()
+	return connectWithOptions(t, noop.NewTracerProvider().Tracer(""), now)
+}
+
+func connectWithOptions(t *testing.T, tracer trace.Tracer, now func() time.Time) *mcp.ClientSession {
+	t.Helper()
 	// A fake sandbox: echoes the code, and exits 1 for code "fail".
 	fake := sandbox.RunnerFunc(func(_ context.Context, req sandbox.Request) (sandbox.Result, error) {
 		if _, err := sandbox.Check(req); err != nil {
@@ -57,7 +68,8 @@ func connectTraced(t *testing.T, tracer trace.Tracer) *mcp.ClientSession {
 		t.Fatal(err)
 	}
 	jobs := inproc.New()
-	rl, err := relay.New(relay.Options{Store: memory.New(), Queue: jobs, Tools: reg, PollInterval: time.Millisecond})
+	opts := relay.Options{Store: memory.New(), Queue: jobs, Tools: reg, PollInterval: time.Millisecond, Now: now}
+	rl, err := relay.New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +95,12 @@ func connectTraced(t *testing.T, tracer trace.Tracer) *mcp.ClientSession {
 	}
 	t.Cleanup(func() { cs.Close() })
 	return cs
+}
+
+func advancingClock() func() time.Time {
+	var tick atomic.Int64
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	return func() time.Time { return base.Add(time.Duration(tick.Add(1)) * time.Second) }
 }
 
 // call runs a tool and decodes its structured output into out.
@@ -115,7 +133,7 @@ func TestListsTools(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if got := strings.Join(names, ","); got != "get_task,get_task_events,list_relay_tools,run_code,solve,submit_task" {
+	if got := strings.Join(names, ","); got != "get_task,get_task_events,list_relay_tools,list_tasks,run_code,solve,submit_task" {
 		t.Errorf("tools = %s", got)
 	}
 }
@@ -172,6 +190,73 @@ func TestSubmitGetEvents(t *testing.T) {
 	}
 }
 
+func TestListTasks(t *testing.T) {
+	cs := connectWithClock(t, advancingClock())
+	type seed struct {
+		key, id string
+		fail    bool
+	}
+	seeds := []seed{{key: "l1"}, {key: "l2"}, {key: "l3"}, {key: "l4", fail: true}}
+	for i := range seeds {
+		calls := []map[string]any{{"tool": "sha256", "args": map[string]any{"text": "x"}}}
+		if seeds[i].fail {
+			calls = []map[string]any{{"tool": "fail", "args": map[string]any{}}}
+		}
+		var submitted TaskView
+		res := call(t, cs, "submit_task", map[string]any{
+			"idempotency_key": seeds[i].key, "calls": calls,
+		}, &submitted)
+		if res.IsError {
+			t.Fatalf("submit %s: %+v", seeds[i].key, res.Content)
+		}
+		seeds[i].id = submitted.TaskID
+	}
+	for _, s := range seeds {
+		var done TaskView
+		call(t, cs, "get_task", map[string]any{"task_id": s.id, "wait_s": 10}, &done)
+		want := "completed"
+		if s.fail {
+			want = "failed"
+		}
+		if done.Status != want {
+			t.Fatalf("task %s status = %s, want %s", s.key, done.Status, want)
+		}
+	}
+	newestFirst := []string{seeds[3].id, seeds[2].id, seeds[1].id, seeds[0].id}
+	check := func(name string, out ListTasksOutput, want []string, wantCursor bool) {
+		t.Helper()
+		got := make([]string, len(out.Tasks))
+		for i, tsk := range out.Tasks {
+			got[i] = tsk.TaskID
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s tasks = %v, want %v", name, got, want)
+		}
+		if (out.NextCursor != "") != wantCursor {
+			t.Errorf("%s next_cursor = %q, want cursor %v", name, out.NextCursor, wantCursor)
+		}
+	}
+
+	var first ListTasksOutput
+	if res := call(t, cs, "list_tasks", map[string]any{"limit": 2}, &first); res.IsError {
+		t.Fatalf("list_tasks: %+v", res.Content)
+	}
+	check("first page", first, newestFirst[:2], true)
+	var second ListTasksOutput
+	call(t, cs, "list_tasks", map[string]any{"limit": 2, "cursor": first.NextCursor}, &second)
+	check("second page", second, newestFirst[2:], false)
+
+	var completed ListTasksOutput
+	call(t, cs, "list_tasks", map[string]any{"status": "completed"}, &completed)
+	check("completed", completed, []string{seeds[2].id, seeds[1].id, seeds[0].id}, false)
+	var failed ListTasksOutput
+	call(t, cs, "list_tasks", map[string]any{"status": "failed"}, &failed)
+	check("failed", failed, []string{seeds[3].id}, false)
+	var pending ListTasksOutput
+	call(t, cs, "list_tasks", map[string]any{"status": "pending"}, &pending)
+	check("pending", pending, []string{}, false)
+}
+
 func TestBigNumbersInArgsStayExact(t *testing.T) {
 	cs := connect(t)
 	var v TaskView
@@ -196,6 +281,9 @@ func TestToolErrorsAreResultsNotProtocolErrors(t *testing.T) {
 		{"unknown relay tool", "submit_task", map[string]any{"calls": []map[string]any{{"tool": "rm_rf"}}}, "unknown tool"},
 		{"missing task", "get_task", map[string]any{"task_id": "task_nope"}, "not found"},
 		{"wait too long", "get_task", map[string]any{"task_id": "task_nope", "wait_s": 26}, "wait_s"},
+		{"list limit too big", "list_tasks", map[string]any{"limit": 101}, "limit"},
+		{"list bad status", "list_tasks", map[string]any{"status": "bogus"}, "status"},
+		{"list bad cursor", "list_tasks", map[string]any{"cursor": "bad"}, "cursor"},
 		{"schema violation", "submit_task", map[string]any{"calls": "not a list"}, "calls"},
 	}
 	for _, tt := range tests {
