@@ -9,9 +9,12 @@ package relay
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,6 +45,12 @@ const storeWriteTimeout = 5 * time.Second
 
 // defaultPollInterval is how often Wait re-reads a task.
 const defaultPollInterval = 50 * time.Millisecond
+
+// List pagination limits.
+const (
+	DefaultListLimit = 20
+	MaxListLimit     = 100
+)
 
 // Options configure a Relay. Store, Queue and Tools are required.
 type Options struct {
@@ -276,6 +285,135 @@ func (r *Relay) Events(ctx context.Context, id string) ([]eventstore.Record, err
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	return recs, nil
+}
+
+// ListRequest asks for a page of tasks, newest first.
+type ListRequest struct {
+	Limit  int         // 0 means DefaultListLimit; at most MaxListLimit
+	Cursor string      // next_cursor from the previous page; empty starts at the newest
+	Status task.Status // optional filter; empty means every status
+}
+
+// ListResult is one page of tasks, newest first.
+type ListResult struct {
+	Tasks      []*task.Task `json:"tasks"`
+	NextCursor string       `json:"next_cursor,omitempty"`
+}
+
+type listCursor struct {
+	At time.Time `json:"at"`
+	ID string    `json:"id"`
+}
+
+// List returns the tasks, newest first, using the store's Streams to find them
+// and Get to rebuild each state from its events. This reads the whole store:
+// fine while the store is small; an index of task metadata would replace it
+// when that gets slow, like Streams.
+func (r *Relay) List(ctx context.Context, req ListRequest) (ListResult, error) {
+	limit := req.Limit
+	if limit == 0 {
+		limit = DefaultListLimit
+	}
+	if limit < 0 || limit > MaxListLimit {
+		return ListResult{}, fmt.Errorf("%w: limit must be 1..%d, got %d", task.ErrInvalidRequest, MaxListLimit, req.Limit)
+	}
+	if req.Status != "" && !validStatus(req.Status) {
+		return ListResult{}, fmt.Errorf("%w: unknown status %q (want pending, running, completed or failed)", task.ErrInvalidRequest, req.Status)
+	}
+	var after *listCursor
+	if req.Cursor != "" {
+		cursor, err := decodeCursor(req.Cursor)
+		if err != nil {
+			return ListResult{}, fmt.Errorf("%w: invalid cursor: %w", task.ErrInvalidRequest, err)
+		}
+		after = &cursor
+	}
+
+	ids, err := r.store.Streams(ctx)
+	if err != nil {
+		return ListResult{}, fmt.Errorf("list tasks: %w", err)
+	}
+	tasks := make([]*task.Task, 0, len(ids))
+	for _, id := range ids {
+		tsk, err := r.Get(ctx, id)
+		if err != nil {
+			return ListResult{}, err
+		}
+		if req.Status != "" && tsk.Status != req.Status {
+			continue
+		}
+		if after != nil && !olderThan(tsk, *after) {
+			continue
+		}
+		tasks = append(tasks, tsk)
+	}
+	slices.SortFunc(tasks, func(first, second *task.Task) int {
+		if !first.CreatedAt.Equal(second.CreatedAt) {
+			if first.CreatedAt.After(second.CreatedAt) {
+				return -1
+			}
+			return 1
+		}
+		// Newest first; equal creation times fall back to the id, descending,
+		// so the order is stable across pages.
+		if first.ID > second.ID {
+			return -1
+		}
+		if first.ID < second.ID {
+			return 1
+		}
+		return 0
+	})
+
+	result := ListResult{Tasks: tasks}
+	if len(tasks) > limit {
+		result.Tasks = tasks[:limit]
+		last := result.Tasks[len(result.Tasks)-1]
+		if result.NextCursor, err = encodeCursor(last); err != nil {
+			return ListResult{}, err
+		}
+	}
+	return result, nil
+}
+
+func validStatus(status task.Status) bool {
+	switch status {
+	case task.StatusPending, task.StatusRunning, task.StatusCompleted, task.StatusFailed:
+		return true
+	}
+	return false
+}
+
+// olderThan reports whether tsk sorts after cursor: the next page starts
+// strictly after the last task of the previous page.
+func olderThan(tsk *task.Task, cursor listCursor) bool {
+	if !tsk.CreatedAt.Equal(cursor.At) {
+		return tsk.CreatedAt.Before(cursor.At)
+	}
+	return tsk.ID < cursor.ID
+}
+
+func encodeCursor(tsk *task.Task) (string, error) {
+	data, err := json.Marshal(listCursor{At: tsk.CreatedAt, ID: tsk.ID})
+	if err != nil {
+		return "", fmt.Errorf("encode list cursor: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(data), nil
+}
+
+func decodeCursor(raw string) (listCursor, error) {
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return listCursor{}, fmt.Errorf("decode base64: %w", err)
+	}
+	var cursor listCursor
+	if err := json.Unmarshal(data, &cursor); err != nil {
+		return listCursor{}, fmt.Errorf("decode JSON: %w", err)
+	}
+	if cursor.ID == "" || cursor.At.IsZero() {
+		return listCursor{}, errors.New("cursor is missing its position")
+	}
+	return cursor, nil
 }
 
 // Run executes the unfinished calls of a task and records the outcome.

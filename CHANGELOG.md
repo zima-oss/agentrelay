@@ -5,6 +5,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Task listing.** `GET /v1/tasks` and the MCP `list_tasks` tool return tasks newest first, with
+  an optional `status` filter and cursor pagination (`limit`, default 20, max 100; `cursor` from
+  the previous page's `next_cursor`).
+
 ## [0.1.0] - 2026-12-13
 
 The first release: one end-to-end scenario. An agent hands agentrelay a task; a model writes the

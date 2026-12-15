@@ -77,6 +77,7 @@ the answer is the same, rebuilt from the event log.
 ```bash
 curl -s localhost:8080/v1/tasks/<id>
 curl -s localhost:8080/v1/tasks/<id>/events
+curl -s 'localhost:8080/v1/tasks?limit=5'
 ```
 
 ## With Claude Code (MCP)
@@ -95,6 +96,7 @@ these MCP tools:
 | `submit_task` | create a task of 1–32 calls; returns at once, a worker runs them in parallel |
 | `get_task` | task state, rebuilt from events; `wait_s` (up to 25) waits for the end |
 | `get_task_events` | raw event history |
+| `list_tasks` | tasks newest first; optional `status` filter and cursor pagination |
 | `run_code` | run one Python or Node snippet in the sandbox; recorded as a one-call task |
 | `solve` | a task in plain words: Claude writes the code and runs it (needs `ANTHROPIC_API_KEY`) |
 
@@ -191,6 +193,7 @@ The design and its limits: [ADR 0011](docs/adr/0011-aws-data-plane-dynamodb-sqs.
 | Method and path | Result |
 |---|---|
 | `POST /v1/tasks` | `202` new task, queued (poll its `Location`), `200` same `Idempotency-Key` seen before, `400` bad request, `422` key reused with a different body |
+| `GET /v1/tasks` | `{"tasks":[...],"next_cursor":"..."}`, newest first; `limit` (default 20, max 100), `cursor` (the previous page's `next_cursor`), optional `status` filter |
 | `GET /v1/tasks/{id}` | task state |
 | `GET /v1/tasks/{id}/events` | event history |
 | `GET /healthz` | liveness |
@@ -270,7 +273,7 @@ agentrelay is an experiment, not a product. What is and is not proven:
 - A task resumed after a crash runs an interrupted tool call again: tools must tolerate being
   run twice. The agent loop does not journal each model turn, so a resumed `solve` pays for its
   model calls again.
-- One tenant: a single bearer token, no per-client quotas, no listing of tasks.
+- One tenant: a single bearer token, no per-client quotas.
 - Containers, not microVMs: the sandbox relies on Docker's or Fargate's isolation.
 
 ## Development

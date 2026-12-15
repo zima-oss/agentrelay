@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,6 +102,20 @@ func calls(spec ...string) []task.Call {
 		out = append(out, task.Call{Tool: spec[i], Args: json.RawMessage(spec[i+1])})
 	}
 	return out
+}
+
+func advancingClock() func() time.Time {
+	var tick atomic.Int64
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	return func() time.Time { return base.Add(time.Duration(tick.Add(1)) * time.Second) }
+}
+
+func taskIDs(tasks []*task.Task) []string {
+	ids := make([]string, len(tasks))
+	for i, tsk := range tasks {
+		ids[i] = tsk.ID
+	}
+	return ids
 }
 
 func TestSubmitRunsAllCalls(t *testing.T) {
@@ -410,6 +425,175 @@ func TestGetUnknown(t *testing.T) {
 	}
 	if _, err := r.Events(context.Background(), "task_nope"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Events err = %v", err)
+	}
+}
+
+func TestListNewestFirstWithCursor(t *testing.T) {
+	ctx := context.Background()
+	r := newRelay(t, memory.New(), Options{Now: advancingClock()})
+	for _, key := range []string{"one", "two", "three", "four", "five"} {
+		if _, _, err := r.Submit(ctx, SubmitRequest{
+			IdempotencyKey: key, Calls: calls("sha256", `{"text":"x"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{
+		task.IDForKey("five"), task.IDForKey("four"), task.IDForKey("three"),
+		task.IDForKey("two"), task.IDForKey("one"),
+	}
+
+	first, err := r.List(ctx, ListRequest{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(taskIDs(first.Tasks), want[:2]) || first.NextCursor == "" {
+		t.Fatalf("first page = %v, cursor %q; want %v", taskIDs(first.Tasks), first.NextCursor, want[:2])
+	}
+	second, err := r.List(ctx, ListRequest{Limit: 2, Cursor: first.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(taskIDs(second.Tasks), want[2:4]) || second.NextCursor == "" {
+		t.Fatalf("second page = %v, cursor %q; want %v", taskIDs(second.Tasks), second.NextCursor, want[2:4])
+	}
+	third, err := r.List(ctx, ListRequest{Limit: 2, Cursor: second.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(taskIDs(third.Tasks), want[4:]) || third.NextCursor != "" {
+		t.Fatalf("third page = %v, cursor %q; want %v and no cursor", taskIDs(third.Tasks), third.NextCursor, want[4:])
+	}
+}
+
+func TestListDefaultLimit(t *testing.T) {
+	ctx := context.Background()
+	r := newRelay(t, memory.New(), Options{Now: advancingClock()})
+	const total = 25
+	for i := range total {
+		key := fmt.Sprintf("k-%02d", i)
+		if _, _, err := r.Submit(ctx, SubmitRequest{
+			IdempotencyKey: key, Calls: calls("sha256", `{"text":"x"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := r.List(ctx, ListRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Tasks) != DefaultListLimit || first.NextCursor == "" {
+		t.Fatalf("default page = %d tasks, cursor %q; want %d tasks and a cursor", len(first.Tasks), first.NextCursor, DefaultListLimit)
+	}
+	if first.Tasks[0].ID != task.IDForKey("k-24") {
+		t.Errorf("first task = %s, want the newest k-24", first.Tasks[0].ID)
+	}
+	second, err := r.List(ctx, ListRequest{Cursor: first.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Tasks) != total-DefaultListLimit || second.NextCursor != "" {
+		t.Fatalf("second page = %d tasks, cursor %q; want %d tasks and no cursor", len(second.Tasks), second.NextCursor, total-DefaultListLimit)
+	}
+	all, err := r.List(ctx, ListRequest{Limit: MaxListLimit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Tasks) != total || all.NextCursor != "" {
+		t.Fatalf("max page = %d tasks, cursor %q; want %d tasks and no cursor", len(all.Tasks), all.NextCursor, total)
+	}
+}
+
+func TestListStatusFilter(t *testing.T) {
+	ctx := context.Background()
+	r := newRelay(t, memory.New(), Options{Now: advancingClock()})
+	submit := func(key string, spec ...string) *task.Task {
+		t.Helper()
+		tsk, _, err := r.Submit(ctx, SubmitRequest{IdempotencyKey: key, Calls: calls(spec...)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tsk
+	}
+	pending := submit("pending", "sha256", `{"text":"x"}`)
+	completed := submit("completed", "sha256", `{"text":"x"}`)
+	if _, err := r.Run(ctx, completed.ID); err != nil {
+		t.Fatal(err)
+	}
+	failed := submit("failed", "fail", `{}`)
+	if _, err := r.Run(ctx, failed.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		status task.Status
+		want   []string
+	}{
+		{"all", "", []string{failed.ID, completed.ID, pending.ID}},
+		{"pending", task.StatusPending, []string{pending.ID}},
+		{"completed", task.StatusCompleted, []string{completed.ID}},
+		{"failed", task.StatusFailed, []string{failed.ID}},
+		{"running", task.StatusRunning, []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := r.List(ctx, ListRequest{Status: tt.status})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Tasks == nil {
+				t.Error("Tasks is nil, want an empty slice in JSON")
+			}
+			if !slices.Equal(taskIDs(got.Tasks), tt.want) {
+				t.Errorf("tasks = %v, want %v", taskIDs(got.Tasks), tt.want)
+			}
+		})
+	}
+}
+
+func TestListEqualTimesTieBreakByIDDescending(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r := newRelay(t, memory.New(), Options{Now: func() time.Time { return now }})
+	var ids []string
+	for _, key := range []string{"a", "b", "c"} {
+		if _, _, err := r.Submit(ctx, SubmitRequest{
+			IdempotencyKey: key, Calls: calls("sha256", `{"text":"x"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, task.IDForKey(key))
+	}
+	slices.Sort(ids)
+	slices.Reverse(ids)
+	got, err := r.List(ctx, ListRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(taskIDs(got.Tasks), ids) {
+		t.Errorf("tasks = %v, want %v", taskIDs(got.Tasks), ids)
+	}
+}
+
+func TestListRejectsBadInput(t *testing.T) {
+	r := newRelay(t, memory.New(), Options{})
+	tests := []struct {
+		name string
+		req  ListRequest
+	}{
+		{"negative limit", ListRequest{Limit: -1}},
+		{"limit too big", ListRequest{Limit: MaxListLimit + 1}},
+		{"unknown status", ListRequest{Status: "bogus"}},
+		{"bad cursor", ListRequest{Cursor: "not a cursor"}},
+		{"cursor without position", ListRequest{Cursor: "e30"}}, // {}
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := r.List(context.Background(), tt.req); !errors.Is(err, task.ErrInvalidRequest) {
+				t.Errorf("err = %v, want task.ErrInvalidRequest", err)
+			}
+		})
 	}
 }
 
